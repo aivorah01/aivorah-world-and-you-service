@@ -396,13 +396,13 @@ describe('rewrite from source (regenerate)', () => {
   };
   beforeEach(() => regenerateStory.mockReset());
 
-  test('saves the rewrite for review only, notes the check, and records who asked', async () => {
+  test('saves the rewrite as a draft (never published), notes the check, and records who asked', async () => {
     const row = storyRow({ status: 'draft', updated_at: '2026-11-09T05:00:00.000Z', title_kid: 'Old kid title' });
     supabase.__seed('ca_stories', [row]);
     regenerateStory.mockResolvedValue({ fields: NEW, verification: { result: 'VERIFIED', note: 'ok' } });
     const res = await send('post', `/stories/${row.id}/regenerate`, { request: 'Simpler words' });
     expect(res.status).toBe(200);
-    expect(res.body.story).toMatchObject({ title_kid: 'New kid title', status: 'review', is_true_fact: false, review_notes: 'AUTO: REGENERATED - VERIFIED' });
+    expect(res.body.story).toMatchObject({ title_kid: 'New kid title', status: 'draft', is_true_fact: false, review_notes: 'AUTO: REGENERATED - VERIFIED' });
     expect(regenerateStory.mock.calls[0][0]).toMatchObject({ request: 'Simpler words', story: expect.objectContaining({ id: row.id }) });
     const [h] = supabase.__rows('ca_audit_log');
     expect(h).toMatchObject({ actor: EDITOR, action: 'story.regenerate', before: expect.objectContaining({ title_kid: 'Old kid title' }) });

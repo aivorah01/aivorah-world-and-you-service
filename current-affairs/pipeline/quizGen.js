@@ -133,10 +133,27 @@ async function generateWeeklyQuiz({ supabase, llm = createLlm(), weekStart, forc
   for (const ageGroup of Object.keys(AGE_GROUPS)) {
     const existing = check(await supabase.from('ca_quiz_questions').select('id, status, story_id')
       .eq('week_start', week).eq('age_group', ageGroup)) || [];
-    const live = existing.filter((q) => LIVE.includes(q.status));
+    let live = existing.filter((q) => LIVE.includes(q.status));
+    // Questions the old approval flow left waiting (review/draft) are
+    // published, one per story; a second one for the same story is archived.
+    const waiting = force ? [] : live.filter((q) => q.status !== 'published');
+    if (waiting.length && writesEnabled) {
+      const seen = new Set(live.filter((q) => q.status === 'published').map((q) => q.story_id).filter(Boolean));
+      const publish = [];
+      const extra = [];
+      for (const q of waiting) {
+        if (q.story_id && seen.has(q.story_id)) { extra.push(q.id); continue; }
+        if (q.story_id) seen.add(q.story_id);
+        publish.push(q.id);
+      }
+      if (publish.length) check(await supabase.from('ca_quiz_questions').update({ status: 'published', reviewed_by: 'auto', reviewed_at: new Date().toISOString() }).in('id', publish).select('id'));
+      if (extra.length) check(await supabase.from('ca_quiz_questions').update({ status: 'archived' }).in('id', extra).select('id'));
+      live = live.filter((q) => !extra.includes(q.id));
+      report.ageGroups[ageGroup] = { waitingPublished: publish.length, duplicatesArchived: extra.length };
+    }
     const covered = new Set(force ? [] : live.map((q) => q.story_id).filter(Boolean));
     const todo = stories.filter((s) => !covered.has(s.id));
-    const age = { alreadyHad: covered.size, produced: 0, missing: [], dropped: [] };
+    const age = { ...(report.ageGroups[ageGroup] || {}), alreadyHad: covered.size, produced: 0, missing: [], dropped: [] };
     report.ageGroups[ageGroup] = age;
     if (!todo.length) continue;
 
@@ -170,6 +187,7 @@ async function generateWeeklyQuiz({ supabase, llm = createLlm(), weekStart, forc
 function summarizeQuiz(report) {
   const ages = Object.entries(report.ageGroups).map(([age, r]) => `${age}: ${r.produced} new question(s)`
     + `${r.alreadyHad ? `, ${r.alreadyHad} already there` : ''}`
+    + `${r.waitingPublished ? ` (${r.waitingPublished} were waiting for approval, now published)` : ''}`
     + `${r.missing.length ? `, no question for ${r.missing.length} stor${r.missing.length === 1 ? 'y' : 'ies'}` : ''}`
     + `${r.dropped.length ? `, dropped ${r.dropped.length}` : ''}`).join('; ');
   return `[ca-quiz] ${report.runId} week ${report.weekStart} ${report.mode}: ${report.stories} published stories (${report.storiesFrom} to ${report.storiesTo}); ${ages}`;

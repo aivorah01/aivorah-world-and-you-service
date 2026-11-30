@@ -471,3 +471,43 @@ describe('regenerateStory', () => {
     expect(out.error).toMatch(/could not rewrite it/);
   });
 });
+
+describe('stories the old approval flow left waiting', () => {
+  test('are published (up to 6 a day, best first) for today and later; past days and rewrites are left alone', async () => {
+    const waiting = (n, publish_date, priority, over = {}) => storyRow({ n, status: 'review', publish_date, priority, review_notes: 'AUTO: VERIFIED', ...over });
+    const today = Array.from({ length: 7 }, (_, i) => waiting(i, '2026-11-15', 10 - i));      // 7 waiting today: 6 go live
+    const tomorrow = [waiting(10, '2026-11-16', 5), storyRow({ n: 11, status: 'published', publish_date: '2026-11-16' })];
+    const past = waiting(20, '2026-11-14', 9);
+    const rewrite = waiting(21, '2026-11-15', 99, { review_notes: 'AUTO: REGENERATED - VERIFIED' });
+    supabase.__seed('ca_stories', [...today, ...tomorrow, past, rewrite]);
+
+    const { llm } = fakeAi({ selected: [] });
+    const report = await runDailyPipeline({ supabase, fetchImpl: fetchFrom({}), llm, now: NOW, env: { CA_PIPELINE_ENABLED: 'true' } });
+    expect(report.pendingPublished).toBe(7);
+    const rows = supabase.__rows('ca_stories');
+    const status = (r) => rows.find((x) => x.id === r.id).status;
+    expect(today.slice(0, 6).map(status)).toEqual(Array(6).fill('published'));
+    expect(status(today[6])).toBe('review');            // the 7th: the day is full
+    expect(status(tomorrow[0])).toBe('published');
+    expect(rows.find((x) => x.id === tomorrow[0].id)).toMatchObject({ reviewed_by: 'auto' });
+    expect(status(past)).toBe('review');                 // a day that has passed is not shown anyway
+    expect(status(rewrite)).toBe('review');
+    expect(supabase.__rows('ca_audit_log').filter((h) => h.action === 'story.published')).toHaveLength(7);
+
+    // Students see today's 6 at once.
+    const app = require('../../index');
+    jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'queueMicrotask'] });
+    try {
+      const digest = await request(app).get('/current-affairs/digest/today?ageGroup=7-12');
+      expect(digest.body.stories).toHaveLength(6);
+    } finally { jest.useRealTimers(); }
+  });
+
+  test('a dry run publishes nothing', async () => {
+    const st = storyRow({ n: 1, status: 'review', publish_date: '2026-11-15' });
+    supabase.__seed('ca_stories', [st]);
+    const { llm } = fakeAi({ selected: [] });
+    await runDailyPipeline({ supabase, fetchImpl: fetchFrom({}), llm, now: NOW, dryRun: true, env: { CA_PIPELINE_ENABLED: 'true' } });
+    expect(supabase.__rows('ca_stories')[0].status).toBe('review');
+  });
+});

@@ -245,7 +245,8 @@ router.post('/stories/:id/regenerate', handle(async (req, res) => {
 
   const v = result.verification;
   const notes = `AUTO: REGENERATED - ${v.result === 'VERIFIED' ? 'VERIFIED' : `CHECK - ${v.note}`}`;
-  const patch = { ...result.fields, review_notes: notes, status: 'review', is_true_fact: false };
+  // A draft: there is no review queue any more; the admin publishes it when happy.
+  const patch = { ...result.fields, review_notes: notes, status: 'draft', is_true_fact: false };
   // Only if nobody changed it while the AI was writing (that can take a while).
   const rows = check(await supabase.from('ca_stories').update(patch)
     .eq('id', story.id).in('status', REGENERATE_FROM).eq('updated_at', story.updated_at).select('*'));

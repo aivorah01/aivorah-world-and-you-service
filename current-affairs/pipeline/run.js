@@ -72,6 +72,33 @@ async function openSlots(supabase, publishDate) {
   return Math.max(0, STORIES_PER_DAY - (data || []).length);
 }
 
+// Stories the old approval flow left waiting (status 'review', saved by the
+// pipeline) for today or a later day are published now, best first, up to 6
+// a day. Nobody can approve them any more, so without this they would never
+// be shown. Rewrites an admin asked for (AUTO: REGENERATED) are left alone.
+async function publishPending(supabase, today, now, report) {
+  const { data, error } = await supabase.from('ca_stories').select('id, publish_date, priority, review_notes, source')
+    .eq('status', 'review').gte('publish_date', today)
+    .order('publish_date', { ascending: true }).order('priority', { ascending: false });
+  if (error) throw new Error(`Could not read the stories waiting for approval: ${error.message}`);
+  const pending = (data || []).filter((r) => !String(r.review_notes || '').startsWith('AUTO: REGENERATED'));
+  const dates = [...new Set(pending.map((r) => r.publish_date))];
+  for (const date of dates) {
+    const ids = pending.filter((r) => r.publish_date === date).slice(0, await openSlots(supabase, date)).map((r) => r.id);
+    if (!ids.length) continue;
+    const { data: done, error: err } = await supabase.from('ca_stories')
+      .update({ status: PUBLISHED, reviewed_by: 'auto', reviewed_at: now.toISOString() })
+      .in('id', ids).eq('status', 'review').select('id, publish_date');
+    if (err) throw new Error(`Could not publish the waiting stories for ${date}: ${err.message}`);
+    report.pendingPublished += (done || []).length;
+    await audit.record((done || []).map((r) => ({
+      actor: 'pipeline', action: 'story.published', entityType: 'story', entityId: r.id,
+      before: { status: 'review' }, after: { status: PUBLISHED, publish_date: r.publish_date },
+      detail: 'Published automatically (it was waiting for approval under the old flow)',
+    })), { client: supabase });
+  }
+}
+
 async function saveRows(supabase, rows, report) {
   for (const row of rows) {
     if (row.status !== PUBLISHED || row.is_true_fact !== false || row.reviewed_by !== 'auto') throw new Error('The pipeline saves only its own automatically published stories');
@@ -104,11 +131,12 @@ async function runDailyPipeline({ supabase, fetchImpl, llm = createLlm(), now = 
   const report = {
     runId, date: publishDate, runDate: today, startedAt: now.toISOString(), mode: writesEnabled ? 'write' : 'dry-run',
     ...(dryRun || writesEnabled ? {} : { note: 'CA_PIPELINE_ENABLED is not "true": nothing was saved.' }),
-    target: STORIES_PER_DAY, slots: STORIES_PER_DAY,
+    target: STORIES_PER_DAY, slots: STORIES_PER_DAY, pendingPublished: 0,
     feeds: {}, collected: {}, selected: {}, verification: {}, written: 0, saved: 0, skipped: [], rows: [],
   };
 
   if (writesEnabled) {
+    await publishPending(supabase, today, now, report);
     report.slots = await openSlots(supabase, publishDate);
     if (!report.slots) {
       report.note = `${publishDate} already has ${STORIES_PER_DAY} published stories: nothing to do.`;
@@ -142,12 +170,13 @@ async function runDailyPipeline({ supabase, fetchImpl, llm = createLlm(), now = 
 
 // A short, safe summary for the server console (no page text, no secrets).
 function summarize(report) {
-  if (report.slots === 0) return `[ca-pipeline] ${report.runId} ${report.date} ${report.mode}: ${report.note}`;
+  const waiting = report.pendingPublished ? `; published ${report.pendingPublished} that were waiting for approval` : '';
+  if (report.slots === 0) return `[ca-pipeline] ${report.runId} ${report.date} ${report.mode}: ${report.note}${waiting}`;
   const failed = (report.feeds.failed || []).map((f) => `${f.source} (${f.reason})`).join('; ') || 'none';
   return `[ca-pipeline] ${report.runId} ${report.date} ${report.mode}: feeds read ${report.feeds.read}, failed ${failed}; `
     + `items ${report.collected.collected} -> kept ${report.collected.kept}; selected ${report.selected.selected}${report.selected.error ? ` (${report.selected.error})` : ''}; `
     + `verified ${report.verification.verified}, unclear ${report.verification.unclear}, dropped ${report.verification.dropped.length}; `
-    + `written ${report.written}; published ${report.saved} of ${report.slots}; skipped ${report.skipped.length}`;
+    + `written ${report.written}; published ${report.saved} of ${report.slots}; skipped ${report.skipped.length}${waiting}`;
 }
 
 // How many days ahead the digest is prepared: CA_DIGEST_DAYS_AHEAD, 0 to 3, default 1 (tomorrow).
@@ -158,4 +187,4 @@ function daysAhead(env = process.env) {
   return Number.isInteger(n) && n >= 0 && n <= 3 ? n : 1;
 }
 
-module.exports = { runDailyPipeline, toRow, reviewNotes, summarize, daysAhead, verifiedFirst, PUBLISHED };
+module.exports = { runDailyPipeline, publishPending, toRow, reviewNotes, summarize, daysAhead, verifiedFirst, PUBLISHED };

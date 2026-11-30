@@ -6,6 +6,15 @@ on:
     # just began, from the stories of the 7 days before it.
     - cron: '0 19 * * 6'
   workflow_dispatch:
+    inputs:
+      week:
+        description: 'Quiz week (its Sunday, YYYY-MM-DD). Empty = the coming Sunday.'
+        required: false
+        default: ''
+      force:
+        description: 'Replace the week''s questions (true/false)'
+        required: false
+        default: 'false'
 
 concurrency:
   group: ca-weekly-quiz
@@ -23,7 +32,7 @@ jobs:
           cache: npm
       - run: npm ci --omit=dev
       - name: Run the weekly quiz generator
-        run: node scripts/generateWeeklyQuiz.js
+        run: node scripts/generateWeeklyQuiz.js ${{ inputs.week && format('--week={0}', inputs.week) || '' }} ${{ inputs.force == 'true' && '--force' || '' }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}

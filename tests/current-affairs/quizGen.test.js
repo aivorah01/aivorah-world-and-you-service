@@ -223,3 +223,28 @@ describe('POST /current-affairs/pipeline/quiz', () => {
     log.mockRestore();
   });
 });
+
+test('questions the old approval flow left waiting are published (one per story); stories without one get one', async () => {
+  const stories = seedWeek();
+  supabase.__seed('ca_quiz_questions', [
+    { id: 'w1', week_start: WEEK, age_group: '7-12', status: 'review', story_id: stories[0].id, position: 1 },
+    { id: 'w2', week_start: WEEK, age_group: '7-12', status: 'review', story_id: stories[0].id, position: 2 }, // same story: archived
+    { id: 'w3', week_start: WEEK, age_group: '7-12', status: 'review', story_id: stories[1].id, position: 3 },
+  ]);
+  const report = await generateWeeklyQuiz({ supabase, llm: fakeAi().llm, weekStart: WEEK, env: ENABLED });
+  expect(report.ageGroups['7-12']).toMatchObject({ waitingPublished: 2, duplicatesArchived: 1, alreadyHad: 2, produced: 40 });
+  const rows = supabase.__rows('ca_quiz_questions').filter((q) => q.age_group === '7-12');
+  const byId = (id) => rows.find((q) => q.id === id);
+  expect(byId('w1')).toMatchObject({ status: 'published', reviewed_by: 'auto' });
+  expect(byId('w3').status).toBe('published');
+  expect(byId('w2').status).toBe('archived');
+  expect(rows.filter((q) => q.status === 'published')).toHaveLength(42);
+  // A dry run would not have changed them.
+});
+
+test('a dry run leaves waiting questions as they are', async () => {
+  const stories = seedWeek();
+  supabase.__seed('ca_quiz_questions', [{ id: 'w1', week_start: WEEK, age_group: '7-12', status: 'review', story_id: stories[0].id, position: 1 }]);
+  await generateWeeklyQuiz({ supabase, llm: fakeAi().llm, weekStart: WEEK, dryRun: true, env: ENABLED });
+  expect(supabase.__rows('ca_quiz_questions')[0].status).toBe('review');
+});
