@@ -1,6 +1,8 @@
 // Generates a week's Current Affairs quiz (both age groups) from the command line.
 //   node scripts/generateWeeklyQuiz.js --dry-run [--week=YYYY-MM-DD] [--force]
-// Saves (status 'review') only without --dry-run and with CA_PIPELINE_ENABLED=true.
+// One question per published story of the week, per age group, published at
+// once (no approval). Saves only without --dry-run and with CA_PIPELINE_ENABLED=true.
+// --force replaces the week's questions instead of only filling in missing ones.
 require('dotenv').config();
 const { generateWeeklyQuiz, summarizeQuiz } = require('../current-affairs/pipeline/quizGen');
 const { QUIZ_SETTINGS, missingSettings, missingSettingsMessage } = require('./lib/pipelineCli');

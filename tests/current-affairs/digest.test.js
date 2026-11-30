@@ -38,12 +38,12 @@ describe('GET /current-affairs/digest/today', () => {
     expect(res.body.stories[0].readTimeSeconds).toBeGreaterThanOrEqual(30);
   });
 
-  test('13-15 gets 7 teen stories with 3 words', async () => {
+  test('13-15 gets 6 teen stories with 3 words', async () => {
     seedStories(20);
     const teen = await request(app).get('/current-affairs/digest/today?ageGroup=13-15');
     expect(teen.status).toBe(200);
-    expect(teen.body).toMatchObject({ ageGroup: '13-15', target: 7 });
-    expect(teen.body.stories).toHaveLength(7);
+    expect(teen.body).toMatchObject({ ageGroup: '13-15', target: 6 });
+    expect(teen.body.stories).toHaveLength(6);
     expect(teen.body.stories[0].title).toMatch(/^Teen title/);
     expect(teen.body.stories[0].newWords).toHaveLength(3);
   });
@@ -52,8 +52,8 @@ describe('GET /current-affairs/digest/today', () => {
     test.each([
       ['under-8', '7-12', /^Kid title/, 6],
       ['8-12', '7-12', /^Kid title/, 6],
-      ['13%2B', '13-15', /^Teen title/, 7],
-      ['13+', '13-15', /^Teen title/, 7], // an unencoded "+" arrives as a space
+      ['13%2B', '13-15', /^Teen title/, 6],
+      ['13+', '13-15', /^Teen title/, 6], // an unencoded "+" arrives as a space
     ])('ageGroup=%s is read as %s', async (sent, expected, title, count) => {
       seedStories(20);
       const res = await request(app).get(`/current-affairs/digest/today?ageGroup=${sent}`);

@@ -7,7 +7,7 @@ jest.mock('../../services/world', () => ({}));
 const request = require('supertest');
 const supabase = require('../../services/supabase');
 const { collect } = require('../../current-affairs/pipeline/collect');
-const { applyPicks, isSuitable } = require('../../current-affairs/pipeline/select');
+const { applyPicks, isSuitable, MAX_STORIES, STORIES_PER_DAY } = require('../../current-affairs/pipeline/select');
 const { verify, extractPageText } = require('../../current-affairs/pipeline/verify');
 const { write, checkWritten } = require('../../current-affairs/pipeline/write');
 const { runDailyPipeline } = require('../../current-affairs/pipeline/run');
@@ -190,7 +190,7 @@ describe('verify reads PIB release pages', () => {
 describe('select', () => {
   const item = (i, category = 'india') => ({ title: `Item ${i}`, summary: 'S', link: `https://n.test/${i}`, source: 'The Hindu', feedCategory: category, hash: `h${i}` });
 
-  test('keeps 5-7 stories within the category split, best scores first, never padding', () => {
+  test('keeps up to 8 ranked picks (6 to publish, 2 reserves) within the category split, best scores first', () => {
     const items = Array.from({ length: 12 }, (_, i) => item(i));
     const pick = (index, category, score) => ({ index, category, score, why: 'w', key_facts: ['fact'] });
     const picks = applyPicks(items, [
@@ -200,14 +200,17 @@ describe('select', () => {
       pick(9, 'sports', 3), pick(10, 'society', 5),                                          // one of sports/env/society
       pick(11, 'economy', 2),
     ]);
-    expect(picks.length).toBeLessThanOrEqual(7);
-    expect(picks.length).toBeGreaterThanOrEqual(5);
+    expect(MAX_STORIES).toBe(8);
+    expect(STORIES_PER_DAY).toBe(6);
+    expect(picks).toHaveLength(8);
     const count = (c) => picks.filter((p) => p.category === c).length;
     expect(count('india')).toBe(3);
     expect(count('world')).toBe(2);
     expect(count('science')).toBe(1);
+    expect(count('economy')).toBe(1);
     expect(picks.filter((p) => ['sports', 'environment', 'society'].includes(p.category))).toHaveLength(1);
     expect(picks.find((p) => p.category === 'society')).toBeTruthy(); // the higher score won
+    expect(picks.map((p) => p.score)).toEqual([...picks.map((p) => p.score)].sort((x, y) => y - x));
   });
 
   test('fewer good items means fewer stories; bad picks are ignored', () => {
@@ -305,24 +308,57 @@ describe('runDailyPipeline', () => {
     { index: 1, category: 'science', score: 4, why: 'w', key_facts: ['A solar mission sent images'] },
   ];
 
-  test("saved rows are tomorrow's digest, always for review, never true facts, with the AUTO note", async () => {
+  test("saved rows are tomorrow's digest, published automatically (no approval), with the AUTO note", async () => {
     const { llm } = fakeAi({ selected, verdicts: [{ result: 'VERIFIED', note: 'ok' }, { result: 'UNCLEAR', note: 'Check the date of the images.' }] });
     const report = await runDailyPipeline({ supabase, fetchImpl: fetchFrom(pages()), llm, now: NOW, env: { CA_PIPELINE_ENABLED: 'true' } });
-    expect(report).toMatchObject({ mode: 'write', saved: 2, written: 2, date: '2026-11-16', runDate: '2026-11-15' });
+    expect(report).toMatchObject({ mode: 'write', saved: 2, written: 2, slots: 6, date: '2026-11-16', runDate: '2026-11-15' });
+    expect(report.short).toBe('Only 2 of 6 stories could be published for 2026-11-16.');
     const rows = supabase.__rows('ca_stories');
     expect(rows).toHaveLength(2);
-    // Prepared on the 15th for the 16th: editors approve it today, students read it tomorrow.
+    // Prepared on the 15th for the 16th: students read it on the 16th, no editor in between.
     const history = supabase.__rows('ca_audit_log');
     expect(history).toHaveLength(2);
-    for (const h of history) expect(h).toMatchObject({ actor: 'pipeline', action: 'story.collected', entity_type: 'story', after: { status: 'review', publish_date: '2026-11-16' } });
+    for (const h of history) expect(h).toMatchObject({ actor: 'pipeline', action: 'story.published', entity_type: 'story', after: { status: 'published', publish_date: '2026-11-16' } });
     expect(history.map((h) => h.entity_id).sort()).toEqual(rows.map((r) => r.id).sort());
     for (const r of rows) {
-      expect(r).toMatchObject({ status: 'review', is_true_fact: false, publish_date: '2026-11-16', source: 'The Hindu' });
+      expect(r).toMatchObject({ status: 'published', is_true_fact: false, reviewed_by: 'auto', reviewed_at: NOW.toISOString(), publish_date: '2026-11-16', source: 'The Hindu' });
       expect(r.source_url_hash).toBe(urlHash(r.source_url));
       expect(r.title_young).toBeUndefined();
     }
     expect(rows.map((r) => r.review_notes).sort()).toEqual(['AUTO: CHECK - Check the date of the images.', 'AUTO: VERIFIED']);
     expect(report.aiCalls).toEqual({ select: 1, verify: 2, write: 2, quiz: 0 });
+  });
+
+  test('6 a day: reserves are written only when needed, VERIFIED before UNCLEAR; a second run only fills the gap', async () => {
+    const heads = ['District libraries announced', 'Solar mission sends images', 'Monsoon reaches Kerala early', 'Chess champion wins final',
+      'New metro line opens Pune', 'Rupee steady against dollar', 'Tiger census shows growth', 'Science fair crowns students'];
+    const many = heads.map((title, i) => ({ title, link: `https://www.thehindu.com/s${i}`, date: hoursAgo(2) }));
+    const pg = { [FEED_URL]: { body: rss(many) } };
+    for (const m of many) pg[m.link] = { body: ARTICLE };
+    const cats = ['india', 'india', 'world', 'world', 'science', 'economy', 'india', 'sports'];
+    const picks = cats.map((category, index) => ({ index, category, score: 5 - index * 0.1, why: 'w', key_facts: ['A fact'] }));
+    // Story 0 is UNCLEAR (moves to the back); the first story written gets two bad answers and is skipped.
+    const bad = goodStory({ v712: { ...goodStory().v712, what_happened: words(5) } });
+    const { llm } = fakeAi({ selected: picks, verdicts: [{ result: 'UNCLEAR', note: 'Check it.' }], writes: [bad, bad] });
+    const report = await runDailyPipeline({ supabase, fetchImpl: fetchFrom(pg), llm, now: NOW, env: { CA_PIPELINE_ENABLED: 'true' } });
+    expect(report.collected.kept).toBe(8); expect(report.selected.selected).toBe(8);
+    expect(report.saved).toBe(6);
+    const rows = supabase.__rows('ca_stories');
+    expect(rows).toHaveLength(6);
+    // The UNCLEAR one was the 8th in line, so it is left out; a reserve took the skipped story's place.
+    expect(rows.some((r) => r.source_url.endsWith('/s0'))).toBe(false);
+    expect(rows.every((r) => r.review_notes === 'AUTO: VERIFIED')).toBe(true);
+
+    // The same day again: already full, no AI used.
+    const again = fakeAi({ selected: picks });
+    const second = await runDailyPipeline({ supabase, fetchImpl: fetchFrom(pg), llm: again.llm, now: NOW, env: { CA_PIPELINE_ENABLED: 'true' } });
+    expect(second).toMatchObject({ slots: 0, saved: 0 });
+    expect(again.ask).not.toHaveBeenCalled();
+
+    // One story taken down: the next run fills just that one place.
+    rows[0].status = 'rejected';
+    const third = await runDailyPipeline({ supabase, fetchImpl: fetchFrom(pg), llm: fakeAi({ selected: picks }).llm, now: NOW, env: { CA_PIPELINE_ENABLED: 'true' } });
+    expect(third.slots).toBe(1);
   });
 
   test('from the saved row, 7-12 sees 1 word and 13-15 sees 2-3', async () => {
@@ -338,7 +374,7 @@ describe('runDailyPipeline', () => {
     const report = await runDailyPipeline({ supabase, fetchImpl: fetchFrom(pages()), llm, now: NOW, dryRun: true, env: { CA_PIPELINE_ENABLED: 'true' } });
     expect(report.mode).toBe('dry-run');
     expect(report.rows).toHaveLength(2);
-    expect(report.rows.every((r) => r.status === 'review' && r.is_true_fact === false)).toBe(true);
+    expect(report.rows.every((r) => r.status === 'published' && r.reviewed_by === 'auto' && r.is_true_fact === false)).toBe(true);
     expect(supabase.__rows('ca_stories')).toHaveLength(0);
   });
 
@@ -358,12 +394,20 @@ describe('runDailyPipeline', () => {
     expect(supabase.__rows('ca_stories')).toHaveLength(0);
   });
 
-  test('AI calls are capped: 1 selection, up to 8 checks, up to 8 writes', async () => {
-    const { llm, ask } = fakeAi({ writes: Array.from({ length: 9 }, () => new Error('No JSON')) });
-    const items = Array.from({ length: 6 }, (_, i) => ({ title: `T${i}`, summary: 'S', keyFacts: ['f'], pageText: 'x' }));
+  test('AI calls are capped: 1 selection, up to 8 checks, up to 12 writes', async () => {
+    const { llm, ask } = fakeAi({ writes: Array.from({ length: 13 }, () => new Error('No JSON')) });
+    const items = Array.from({ length: 8 }, (_, i) => ({ title: `T${i}`, summary: 'S', keyFacts: ['f'], pageText: 'x' }));
     const { report } = await write(items, llm);
-    expect(ask).toHaveBeenCalledTimes(8);
-    expect(report.skipped.at(-1).reason).toMatch(/AI call limit for write reached \(8\)/);
+    expect(ask).toHaveBeenCalledTimes(12);
+    expect(report.skipped.at(-1).reason).toMatch(/AI call limit for write reached \(12\)/);
+  });
+
+  test('write stops once the limit is written (reserves untouched)', async () => {
+    const { llm, ask } = fakeAi();
+    const items = Array.from({ length: 8 }, (_, i) => ({ title: `T${i}`, summary: 'S', keyFacts: ['f'], pageText: 'x' }));
+    const { stories } = await write(items, llm, { limit: 6 });
+    expect(stories).toHaveLength(6);
+    expect(ask).toHaveBeenCalledTimes(6);
   });
 });
 

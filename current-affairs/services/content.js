@@ -6,7 +6,7 @@
 // _young columns (the retired under-8 version) are no longer shown.
 const AGE_GROUPS = {
   '7-12':  { column: 'kid',  storiesPerDay: 6, newWords: 1, wordsPerMinute: 130 },
-  '13-15': { column: 'teen', storiesPerDay: 7, newWords: 3, wordsPerMinute: 170 },
+  '13-15': { column: 'teen', storiesPerDay: 6, newWords: 3, wordsPerMinute: 170 },
 };
 const AGE_GROUP_NAMES = Object.keys(AGE_GROUPS);
 

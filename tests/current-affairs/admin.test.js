@@ -1,5 +1,6 @@
-// Admin content tool: only editors get in; stories and quiz questions can be
-// reviewed, edited, written and published; analytics come from the activity tables.
+// Admin content tool: only editors get in. Stories and quiz questions publish
+// automatically (no approval step); an editor can edit or take them down,
+// write their own, and see analytics from the activity tables.
 jest.mock('../../services/supabase', () => require('./helpers/fakeSupabase').createFakeSupabase());
 jest.mock('../../services/firebaseAdmin', () => require('./helpers/fakeFirebase'));
 jest.mock('../../current-affairs/pipeline/regenerate', () => ({ regenerateStory: jest.fn() }));
@@ -148,75 +149,41 @@ describe('story checks (warnings, image, source link)', () => {
   });
 });
 
-describe('bulk review', () => {
-  test("publish selected as today's digest: stamped, dated today, then shown to students", async () => {
-    const a = storyRow({ n: 1, status: 'review', publish_date: '2026-11-08', review_notes: 'AUTO: VERIFIED' });
-    const b = storyRow({ n: 2, status: 'draft', publish_date: '2026-11-08' });
-    const live = storyRow({ n: 3, status: 'published', publish_date: '2026-11-08' });
-    const gone = storyRow({ n: 4, status: 'rejected' });
-    supabase.__seed('ca_stories', [a, b, live, gone]);
-    const res = await send('post', '/stories/bulk-status', { ids: [a.id, b.id, live.id, gone.id, 'nope'], status: 'published', publishDate: 'today' });
+describe('no approval step: take down a live story', () => {
+  test('the approval endpoints are gone', async () => {
+    const st = storyRow({ n: 1, status: 'review' });
+    supabase.__seed('ca_stories', [st]);
+    expect((await send('post', '/stories/bulk-status', { ids: [st.id], status: 'published' })).status).toBe(404);
+    expect((await send('post', '/quiz/publish', { weekStart: '2026-11-08', ageGroup: '7-12' })).status).toBe(404);
+  });
+
+  test("taking a live story down hides it and its quiz questions; other stories' questions stay", async () => {
+    const live = storyRow({ n: 1, status: 'published', publish_date: '2026-11-09' });
+    const other = storyRow({ n: 2, status: 'published', publish_date: '2026-11-09' });
+    supabase.__seed('ca_stories', [live, other]);
+    const mine = [questionRow({ story_id: live.id }), questionRow({ story_id: live.id, age_group: '13-15' })];
+    const theirs = questionRow({ story_id: other.id });
+    supabase.__seed('ca_quiz_questions', [...mine, theirs]);
+
+    const res = await send('post', `/stories/${live.id}/status`, { status: 'rejected' });
     expect(res.status).toBe(200);
-    expect(res.body.updated).toBe(2);
-    expect(res.body.results).toEqual([
-      { id: a.id, ok: true, status: 'published', publish_date: '2026-11-09' },
-      { id: b.id, ok: true, status: 'published', publish_date: '2026-11-09' },
-      { id: live.id, ok: false, reason: 'not waiting for review (it is published)' },
-      { id: gone.id, ok: false, reason: 'not waiting for review (it is rejected)' },
-      { id: 'nope', ok: false, reason: 'not a story id' },
-    ]);
-    const saved = supabase.__rows('ca_stories').find((r) => r.id === a.id);
-    expect(saved).toMatchObject({ reviewed_by: EDITOR, is_true_fact: true });
+    expect(res.body).toMatchObject({ story: { status: 'rejected' }, questionsRemoved: 2 });
     const digest = await request(app).get('/current-affairs/digest/today?ageGroup=7-12');
-    expect(digest.body.date).toBe('2026-11-09');
-    expect(digest.body.stories.map((s) => s.id).sort()).toEqual([a.id, b.id].sort());
+    expect(digest.body.stories.map((x) => x.id)).toEqual([other.id]);
+    const qs = supabase.__rows('ca_quiz_questions');
+    expect(qs.filter((q) => q.story_id === live.id).every((q) => q.status === 'archived')).toBe(true);
+    expect(qs.find((q) => q.id === theirs.id).status).toBe('published');
+    expect(supabase.__rows('ca_audit_log').map((h) => h.action).sort()).toEqual(['quiz_question.archived', 'quiz_question.archived', 'story.rejected']);
   });
 
-  test('reject selected; publishing without a date keeps each story’s own date, if it has not passed', async () => {
-    const a = storyRow({ n: 1, status: 'review', publish_date: '2026-11-08' });
-    const b = storyRow({ n: 2, status: 'review', publish_date: '2026-11-10' });
-    const old = storyRow({ n: 3, status: 'review', publish_date: '2026-11-07' });
-    supabase.__seed('ca_stories', [a, b, old]);
-    expect((await send('post', '/stories/bulk-status', { ids: [a.id], status: 'rejected' })).body.results[0]).toMatchObject({ ok: true, status: 'rejected' });
-    expect((await send('post', '/stories/bulk-status', { ids: [b.id], status: 'published' })).body.results[0]).toMatchObject({ ok: true, publish_date: '2026-11-10' });
-    const past = (await send('post', '/stories/bulk-status', { ids: [old.id], status: 'published' })).body.results[0];
-    expect(past).toMatchObject({ ok: false });
-    expect(past.reason).toMatch(/2026-11-07, which has passed/);
-    expect(supabase.__rows('ca_stories').find((r) => r.id === old.id).status).toBe('review');
-  });
-
-  test("approve the whole of tomorrow's digest: scheduled, hidden from students until that day", async () => {
-    const stories = [1, 2, 3].map((n) => storyRow({ n, status: 'review', publish_date: '2026-11-10', review_notes: 'AUTO: VERIFIED' }));
-    supabase.__seed('ca_stories', stories);
-    const res = await send('post', '/stories/bulk-status', { ids: stories.map((s) => s.id), status: 'published', publishDate: 'tomorrow' });
-    expect(res.body.updated).toBe(3);
-    expect(res.body.results.every((r) => r.ok && r.publish_date === '2026-11-10')).toBe(true);
-    // Today (9 Nov) students see nothing, and the story page refuses a scheduled story.
-    expect((await request(app).get('/current-affairs/digest/today?ageGroup=7-12')).body.stories).toHaveLength(0);
-    expect((await request(app).get(`/current-affairs/story/${stories[0].id}?ageGroup=7-12`)).status).toBe(404);
-    // Each approval is in the history with the editor and the day it goes live.
-    const history = supabase.__rows('ca_audit_log');
-    expect(history).toHaveLength(3);
-    expect(history[0]).toMatchObject({ actor: EDITOR, action: 'story.published', before: { status: 'review' }, after: { status: 'published', publish_date: '2026-11-10' } });
-    expect(history[0].detail).toMatch(/scheduled: students see it on 2026-11-10/);
-  });
-
-  test('publishDate can be today, tomorrow or a date that has not passed', async () => {
-    const s = storyRow({ n: 1, status: 'review', publish_date: '2026-11-09' });
-    supabase.__seed('ca_stories', [s]);
-    expect((await send('post', '/stories/bulk-status', { ids: [s.id], status: 'published', publishDate: '2026-11-08' })).status).toBe(400);
-    expect((await send('post', '/stories/bulk-status', { ids: [s.id], status: 'published', publishDate: 'someday' })).status).toBe(400);
-    const res = await send('post', '/stories/bulk-status', { ids: [s.id], status: 'published', publishDate: '2026-11-12' });
-    expect(res.body.results[0]).toMatchObject({ ok: true, publish_date: '2026-11-12' });
-  });
-
-  test('checks its input and needs an editor', async () => {
-    const ids = Array.from({ length: 21 }, () => storyRow().id);
-    expect((await send('post', '/stories/bulk-status', { ids, status: 'published' })).status).toBe(400);
-    expect((await send('post', '/stories/bulk-status', { ids: [], status: 'published' })).status).toBe(400);
-    expect((await send('post', '/stories/bulk-status', { ids: [ids[0]], status: 'archived' })).status).toBe(400);
-    expect((await send('post', '/stories/bulk-status', { ids: [ids[0]], status: 'published', publishDate: '2026-01-01' })).status).toBe(400); // passed
-    expect((await send('post', '/stories/bulk-status', { ids: [ids[0]], status: 'published' }, 'kid@school.in')).status).toBe(403);
+  test('archiving also takes the questions down; a rejected story can never come back', async () => {
+    const live = storyRow({ n: 1, status: 'published', publish_date: '2026-11-09' });
+    supabase.__seed('ca_stories', [live]);
+    supabase.__seed('ca_quiz_questions', [questionRow({ story_id: live.id })]);
+    expect((await send('post', `/stories/${live.id}/status`, { status: 'archived' })).body.questionsRemoved).toBe(1);
+    const gone = storyRow({ n: 2, status: 'rejected' });
+    supabase.__seed('ca_stories', [gone]);
+    expect((await send('post', `/stories/${gone.id}/status`, { status: 'published' })).status).toBe(409);
   });
 
   test('last auto run: when the pipeline last saved stories, and how many were verified', async () => {
@@ -266,12 +233,20 @@ describe('quiz question ↔ story link', () => {
 });
 
 describe('quiz', () => {
-  test('a rejected question is never published, alone or with the whole week', async () => {
+  test('a rejected question is never published again', async () => {
     const q = questionRow({ status: 'rejected' });
     supabase.__seed('ca_quiz_questions', [q]);
     expect((await send('post', `/quiz/${q.id}/status`, { status: 'published' })).status).toBe(409);
-    expect((await send('post', '/quiz/publish', { weekStart: '2026-11-08', ageGroup: '7-12' })).body.published).toBe(0);
     expect(supabase.__rows('ca_quiz_questions')[0].status).toBe('rejected');
+  });
+
+  test('an editor can take one live question down; students stop getting it', async () => {
+    const qs = weekQuestions();
+    supabase.__seed('ca_quiz_questions', qs);
+    expect((await send('post', `/quiz/${qs[0].id}/status`, { status: 'rejected' })).status).toBe(200);
+    const week = await request(app).get('/current-affairs/quiz/week?ageGroup=7-12');
+    expect(week.body.questions).toHaveLength(9);
+    expect(week.body.questions.map((q) => q.id)).not.toContain(qs[0].id);
   });
 
   test("lists this week's questions with answers, in order", async () => {
@@ -294,20 +269,6 @@ describe('quiz', () => {
     expect(ok.body.question).toMatchObject({ question: 'Better question?', correct_index: 0, explanation: 'Clearer.' });
   });
 
-  test('publishing a week makes the quiz playable; rejected questions stay out', async () => {
-    const qs = weekQuestions({ status: 'review' });
-    qs[9].status = 'rejected';
-    supabase.__seed('ca_quiz_questions', qs);
-    const before = await request(app).get('/current-affairs/quiz/week?ageGroup=7-12');
-    expect(before.body.questions || []).toHaveLength(0);
-
-    const pub = await send('post', '/quiz/publish', { weekStart: '2026-11-08', ageGroup: '7-12' });
-    expect(pub.body).toEqual({ published: 9 });
-    const after = await request(app).get('/current-affairs/quiz/week?ageGroup=7-12');
-    expect(after.body.questions).toHaveLength(9);
-    expect(after.body.questions[0]).not.toHaveProperty('correct_index');
-  });
-
   test('a question sent with an old age group (8-12) is saved as 7-12', async () => {
     const old = await send('post', '/quiz', {
       week_start: '2026-11-08', age_group: '8-12', category: 'india', question_type: 'true_false',
@@ -323,9 +284,11 @@ describe('quiz', () => {
       question: 'The Pacific is the largest ocean.', options: ['True', 'False'], correct_index: 0, explanation: 'It is.',
     });
     expect(res.status).toBe(201);
-    expect(res.body.question).toMatchObject({ status: 'review', age_group: '13-15' });
+    // Live at once: no approval step.
+    expect(res.body.question).toMatchObject({ status: 'published', age_group: '13-15', reviewed_by: EDITOR });
     const weeks = await get('/quiz/weeks');
-    expect(weeks.body.weeks).toEqual([{ weekStart: '2026-11-08', ageGroup: '13-15', counts: { review: 1 } }]);
+    expect(weeks.body.weeks).toEqual([{ weekStart: '2026-11-08', ageGroup: '13-15', counts: { published: 1 } }]);
+    expect((await request(app).get('/current-affairs/quiz/week?ageGroup=13-15')).body.total).toBe(1);
   });
 });
 

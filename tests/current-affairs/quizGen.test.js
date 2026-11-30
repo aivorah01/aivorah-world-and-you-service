@@ -1,4 +1,4 @@
-// Weekly quiz generator with a fake Supabase and a mocked AI: no network.
+// Weekly question bank (one question per story) with a fake Supabase and a mocked AI: no network.
 jest.mock('../../services/supabase', () => require('./helpers/fakeSupabase').createFakeSupabase());
 jest.mock('../../services/firebaseAdmin', () => require('./helpers/fakeFirebase'));
 jest.mock('../../services/dailyTidbit', () => ({}));
@@ -6,43 +6,46 @@ jest.mock('../../services/world', () => ({}));
 
 const request = require('supertest');
 const supabase = require('../../services/supabase');
-const { generateWeeklyQuiz, checkQuestion, fillSlots, defaultWeekStart } = require('../../current-affairs/pipeline/quizGen');
+const { generateWeeklyQuiz, checkQuestion, defaultWeekStart, STORIES_PER_CALL } = require('../../current-affairs/pipeline/quizGen');
 const { createLlm } = require('../../current-affairs/pipeline/llm');
 const { storyRow, auth } = require('./helpers/fixtures');
 
 const WEEK = '2026-11-15'; // a Sunday: stories 8-14 Nov (the 7 days before it)
 const ENABLED = { CA_PIPELINE_ENABLED: 'true' };
-const CATS = ['india', 'india', 'world', 'world', 'science', 'science', 'economy', 'environment', 'sports', 'society'];
-const TYPES = ['mcq', 'mcq', 'mcq', 'mcq', 'mcq', 'mcq', 'true_false', 'true_false', 'reasoning', 'reasoning'];
+const CATS = ['india', 'india', 'world', 'world', 'science', 'economy'];
+const DAYS = ['2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13', '2026-11-14'];
 
-// One published story per category in the week, plus ones the quiz must ignore.
+// 6 published stories a day for the week (42), plus ones the quiz must ignore.
 function seedWeek() {
-  const stories = CATS.map((category, i) => storyRow({ n: i, category, status: 'published', publish_date: `2026-11-${String(8 + (i % 7)).padStart(2, '0')}` }));
+  const stories = DAYS.flatMap((publish_date, d) => CATS.map((category, i) =>
+    storyRow({ n: d * 6 + i, category, status: 'published', publish_date, priority: 10 - i })));
   supabase.__seed('ca_stories', [
     ...stories,
-    storyRow({ n: 20, status: 'review', publish_date: '2026-11-12' }),     // not published
-    storyRow({ n: 21, status: 'published', publish_date: '2026-11-07' }),  // the week before
-    storyRow({ n: 22, status: 'published', publish_date: '2026-11-15' }),  // the quiz's own Sunday: next week's quiz
+    storyRow({ n: 90, status: 'review', publish_date: '2026-11-12' }),     // not published
+    storyRow({ n: 91, status: 'rejected', publish_date: '2026-11-12' }),   // taken down
+    storyRow({ n: 92, status: 'published', publish_date: '2026-11-07' }),  // the week before
+    storyRow({ n: 93, status: 'published', publish_date: '2026-11-15' }),  // the quiz's own Sunday: next week's quiz
   ]);
   return stories;
 }
 
 function question(i, over = {}) {
-  const type = TYPES[i];
+  const type = ['mcq', 'mcq', 'true_false', 'reasoning'][i % 4];
   return {
-    story_index: i, category: CATS[i], question_type: type, question: `What happened in story number ${i}?`,
+    story_index: i, question_type: type, question: `What happened in story number ${i}?`,
     options: type === 'true_false' ? ['True', 'False'] : ['Option A', 'Option B', 'Option C', 'Option D'],
     correct_index: 1, explanation: 'The story says so.', extra_fact: 'A fact from the story.', ...over,
   };
 }
-const tenQuestions = () => CATS.map((_, i) => question(i));
 
-function fakeAi(answers) {
+// The AI: answers from the queue first, then one good question for every story in the prompt.
+const storiesIn = (prompt) => (prompt.match(/^STORY \d+/gm) || []).length;
+function fakeAi(answers = []) {
   const queue = [...answers];
-  const ask = jest.fn(async () => {
-    const next = queue.length ? queue.shift() : { questions: tenQuestions() };
+  const ask = jest.fn(async (prompt) => {
+    const next = queue.length ? queue.shift() : { questions: Array.from({ length: storiesIn(prompt) }, (_, i) => question(i)) };
     if (next instanceof Error) throw next;
-    return next;
+    return typeof next === 'function' ? next(prompt) : next;
   });
   return { llm: createLlm({ ask }), ask };
 }
@@ -56,114 +59,139 @@ test('the default week is the upcoming Sunday, or today on a Sunday', () => {
   expect(defaultWeekStart(new Date('2026-11-16T05:00:00Z'))).toBe('2026-11-22'); // Monday
 });
 
-test('10 questions per age group in the required mix, each tied to a story of that week, all for review', async () => {
+test('one question per published story of the week (42), for each age group, published at once', async () => {
   const stories = seedWeek();
-  const { llm, ask } = fakeAi([]);
+  const { llm, ask } = fakeAi();
   const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, env: ENABLED });
-  expect(report).toMatchObject({ storiesFrom: '2026-11-08', storiesTo: '2026-11-14', stories: 10, mode: 'write' });
-  expect(ask).toHaveBeenCalledTimes(2); // one per age group
+  expect(report).toMatchObject({ storiesFrom: '2026-11-08', storiesTo: '2026-11-14', stories: 42, mode: 'write' });
+  expect(report.note).toBeUndefined();
+  // Batches of up to 7 stories: 6 calls per age group.
+  expect(STORIES_PER_CALL).toBe(7);
+  expect(ask).toHaveBeenCalledTimes(12);
+  for (const [prompt] of ask.mock.calls) expect(storiesIn(prompt)).toBeLessThanOrEqual(7);
   const rows = supabase.__rows('ca_quiz_questions');
-  const weekIds = new Set(stories.map((s) => s.id));
   for (const age of ['7-12', '13-15']) {
     const qs = rows.filter((r) => r.age_group === age).sort((a, b) => a.position - b.position);
-    expect(qs).toHaveLength(10);
-    expect(qs.map((q) => q.position)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    expect(qs.map((q) => q.category)).toEqual(CATS);
-    const types = qs.reduce((t, q) => ({ ...t, [q.question_type]: (t[q.question_type] || 0) + 1 }), {});
-    expect(types).toEqual({ mcq: 6, true_false: 2, reasoning: 2 });
-    for (const q of qs) {
-      expect(q).toMatchObject({ week_start: WEEK, status: 'review' });
-      expect(weekIds.has(q.story_id)).toBe(true);
-      expect(q.explanation).toBeTruthy();
-    }
+    expect(qs).toHaveLength(42);
+    expect(report.ageGroups[age]).toMatchObject({ produced: 42, saved: 42, alreadyHad: 0, missing: [] });
+    // Each story exactly once, in the week's story order, with the story's own category.
+    expect(qs.map((q) => q.story_id)).toEqual(stories.map((st) => st.id));
+    expect(qs.map((q) => q.position)).toEqual(stories.map((_, i) => i + 1));
+    expect(qs.map((q) => q.category)).toEqual(stories.map((st) => st.category));
+    for (const q of qs) expect(q).toMatchObject({ week_start: WEEK, status: 'published', reviewed_by: 'auto' });
   }
-  expect(rows.some((r) => r.status === 'published')).toBe(false);
   // The prompt names the age group and gives that age's text.
   expect(ask.mock.calls[0][0]).toMatch(/Age group: 7-12/);
   expect(ask.mock.calls[0][0]).toMatch(/Kid title 0/);
-  expect(ask.mock.calls[1][0]).toMatch(/Age group: 13-15/);
-  expect(ask.mock.calls[1][0]).toMatch(/Teen title 0/);
+  expect(ask.mock.calls[0][0]).toMatch(/exactly ONE question for EACH story/);
+  expect(ask.mock.calls[6][0]).toMatch(/Age group: 13-15/);
+  expect(ask.mock.calls[6][0]).toMatch(/Teen title 0/);
 });
 
-test('a week that already has questions is not generated again, unless forced', async () => {
-  seedWeek();
+test('running again only fills stories without a question; force replaces the week', async () => {
+  const stories = seedWeek();
   supabase.__seed('ca_quiz_questions', [
-    { id: 'q1', week_start: WEEK, age_group: '7-12', status: 'review' },
-    { id: 'q2', week_start: WEEK, age_group: '13-15', status: 'rejected' },
+    { id: 'q1', week_start: WEEK, age_group: '7-12', status: 'published', story_id: stories[0].id },
+    { id: 'q2', week_start: WEEK, age_group: '13-15', status: 'rejected', story_id: stories[0].id }, // taken down: does not count
   ]);
-  const { llm, ask } = fakeAi([]);
-  const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, env: ENABLED });
-  expect(report.ageGroups['7-12'].skipped).toMatch(/already has 1 question/);
-  expect(report.ageGroups['13-15'].produced).toBe(10); // only a rejected one existed
-  expect(ask).toHaveBeenCalledTimes(1);
-  const forced = await generateWeeklyQuiz({ supabase, llm: fakeAi([]).llm, weekStart: WEEK, env: ENABLED, force: true });
-  expect(forced.ageGroups['7-12'].produced).toBe(10);
+  const first = fakeAi();
+  const report = await generateWeeklyQuiz({ supabase, llm: first.llm, weekStart: WEEK, env: ENABLED });
+  expect(report.ageGroups['7-12']).toMatchObject({ alreadyHad: 1, produced: 41 });
+  expect(report.ageGroups['13-15']).toMatchObject({ alreadyHad: 0, produced: 42 });
+  expect(first.ask.mock.calls[0][0]).not.toMatch(/Kid title 0\n/);
+
+  const again = fakeAi();
+  const second = await generateWeeklyQuiz({ supabase, llm: again.llm, weekStart: WEEK, env: ENABLED });
+  expect(again.ask).not.toHaveBeenCalled();
+  expect(second.ageGroups['7-12']).toMatchObject({ alreadyHad: 42, produced: 0 });
+
+  const forced = await generateWeeklyQuiz({ supabase, llm: fakeAi().llm, weekStart: WEEK, env: ENABLED, force: true });
+  expect(forced.ageGroups['7-12']).toMatchObject({ produced: 42, archived: 42 });
+  const live = supabase.__rows('ca_quiz_questions').filter((q) => q.age_group === '7-12' && q.status === 'published');
+  expect(live).toHaveLength(42);
+  expect(live.map((q) => q.id)).not.toContain('q1');
 });
 
-test('invalid questions are retried once, then dropped and reported', async () => {
-  seedWeek();
-  const broken = tenQuestions();
-  broken[0] = question(0, { correct_index: 7 });
-  broken[6] = question(6, { options: ['Yes', 'No'] });
-  broken[9] = question(9, { explanation: '' });
+test('invalid questions: one retry for just those stories, then the story is reported as missing', async () => {
+  supabase.__seed('ca_stories', CATS.map((category, i) => storyRow({ n: i, category, status: 'published', publish_date: DAYS[0] })));
+  const broken = Array.from({ length: 6 }, (_, i) => question(i));
+  broken[1] = question(1, { correct_index: 7 });
+  broken[2] = question(2, { options: ['Yes', 'No'] });
+  broken[4] = question(4, { explanation: '' });
+  const retryPrompts = [];
   const { llm, ask } = fakeAi([
     { questions: broken },
-    { questions: [question(0), question(6, { options: ['True', 'True'] })] }, // one fixed, one still bad
-    { questions: tenQuestions() },
+    // The retry holds only the 3 stories still missing (re-numbered 0-2): one fixed, one still bad, one left out.
+    (prompt) => { retryPrompts.push(prompt); return { questions: [question(0), question(1, { options: ['True', 'True'] })] }; },
   ]);
   const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, dryRun: true });
+  expect(storiesIn(retryPrompts[0])).toBe(3);
+  expect(ask.mock.calls[1][0]).toMatch(/Kid title 1/);
   const kid = report.ageGroups['7-12'];
-  expect(ask.mock.calls[1][0]).toMatch(/Write 3 replacement question\(s\) only/);
-  expect(kid.produced).toBe(8);
-  expect(kid.shortSlots).toEqual(['economy/environment (1 of 2)', 'sports/society (1 of 2)']);
+  expect(kid.produced).toBe(4);
+  expect(kid.missing).toEqual(['Kid title 2', 'Kid title 4']);
   expect(kid.dropped.map((d) => d.error)).toEqual([
     'correct_index is not one of the options',
     'true_false needs options exactly ["True","False"]',
     'explanation is empty',
-    'true_false needs options exactly ["True","False"]',
+    'mcq needs 4 options',
   ]);
+  expect(report.ageGroups['13-15'].produced).toBe(6);
 });
 
-test('fewer than 5 stories: only what they support, short slots named, nothing invented', async () => {
+test('fewer than 10 stories: a question for each, and the report says every student gets them all', async () => {
   supabase.__seed('ca_stories', [
     storyRow({ n: 1, category: 'india', status: 'published', publish_date: '2026-11-10' }),
     storyRow({ n: 2, category: 'science', status: 'published', publish_date: '2026-11-11' }),
   ]);
-  const { llm } = fakeAi([
-    { questions: [question(0, { category: 'india' }), question(1, { category: 'science', story_index: 1 }), question(5, { story_index: 5 })] },
-    { questions: [] },
-    { questions: [question(0, { category: 'india' })] },
-  ]);
+  const { llm } = fakeAi([{ questions: [question(0), question(1), question(5, { story_index: 5 })] }]);
   const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, dryRun: true });
-  expect(report.note).toMatch(/Only 2 published stories/);
+  expect(report.note).toMatch(/Only 2 published stories this week: every student gets the same 2/);
   expect(report.ageGroups['7-12'].produced).toBe(2); // story_index 5 does not exist: dropped
-  expect(report.ageGroups['7-12'].shortSlots).toContain('world (0 of 2)');
-  expect(report.rows.every((r) => r.status === 'review')).toBe(true);
+  expect(report.ageGroups['7-12'].dropped[0].error).toBe('story_index does not match a story');
+  expect(report.rows.every((r) => r.status === 'published')).toBe(true);
+});
+
+test('no stories: no AI call, nothing saved', async () => {
+  const { llm, ask } = fakeAi();
+  const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, env: ENABLED });
+  expect(ask).not.toHaveBeenCalled();
+  expect(report.ageGroups['7-12']).toMatchObject({ produced: 0 });
+  expect(supabase.__rows('ca_quiz_questions')).toHaveLength(0);
 });
 
 test('a dry run (or no CA_PIPELINE_ENABLED) saves nothing', async () => {
   seedWeek();
-  const dry = await generateWeeklyQuiz({ supabase, llm: fakeAi([]).llm, weekStart: WEEK, dryRun: true, env: ENABLED });
-  expect(dry.rows).toHaveLength(20);
-  const off = await generateWeeklyQuiz({ supabase, llm: fakeAi([]).llm, weekStart: WEEK, env: {} });
+  const dry = await generateWeeklyQuiz({ supabase, llm: fakeAi().llm, weekStart: WEEK, dryRun: true, env: ENABLED });
+  expect(dry.rows).toHaveLength(84);
+  const off = await generateWeeklyQuiz({ supabase, llm: fakeAi().llm, weekStart: WEEK, env: {} });
   expect(off.mode).toBe('dry-run');
   expect(supabase.__rows('ca_quiz_questions')).toHaveLength(0);
 });
 
-test('checkQuestion and fillSlots', () => {
-  const stories = [{ id: 's0' }];
-  expect(checkQuestion(question(0), stories).question).toMatchObject({ story_id: 's0', correct_index: 1 });
+test('the AI call budget covers a full week with every retry, and no more', async () => {
+  seedWeek();
+  const { llm, ask } = fakeAi(Array.from({ length: 40 }, () => new Error('No JSON in the AI reply')));
+  const report = await generateWeeklyQuiz({ supabase, llm, weekStart: WEEK, dryRun: true });
+  // 6 batches x 2 tries x 2 age groups: every story is missing, nothing invented.
+  expect(ask).toHaveBeenCalledTimes(24);
+  expect(report.ageGroups['7-12'].missing).toHaveLength(42);
+  expect(report.ageGroups['13-15'].missing).toHaveLength(42);
+  await expect(llm.json('quiz', 'one more')).rejects.toThrow(/AI call limit for quiz reached \(24\)/);
+});
+
+test("checkQuestion: the category is always the story's own", () => {
+  const stories = [{ id: 's0', category: 'science' }];
+  expect(checkQuestion(question(0, { category: 'india' }), stories).question).toMatchObject({ story_id: 's0', correct_index: 1, category: 'science' });
   expect(checkQuestion(question(0, { options: ['A', 'A', 'B', 'C'] }), stories).error).toBe('options are not distinct');
   expect(checkQuestion(question(0, { question: 'Short?' }), stories).error).toBe('question length is not sensible');
   expect(checkQuestion(question(0, { story_index: 3 }), stories).error).toBe('story_index does not match a story');
-  const { questions, short } = fillSlots([{ category: 'india' }, { category: 'india' }, { category: 'india' }, { category: 'sports' }]);
-  expect(questions.map((q) => q.category)).toEqual(['india', 'india', 'sports']);
-  expect(short).toEqual(['world (0 of 2)', 'science (0 of 2)', 'economy/environment (0 of 2)', 'sports/society (1 of 2)']);
+  expect(checkQuestion(question(0, { question_type: 'essay' }), stories).error).toBe('unknown question_type essay');
 });
 
 test('the admin quiz tool shows the story title next to each question', async () => {
   const [story] = seedWeek();
-  supabase.__seed('ca_quiz_questions', [{ id: 'q1', week_start: WEEK, age_group: '7-12', status: 'review', position: 1, story_id: story.id, options: ['True', 'False'], correct_index: 0 }]);
+  supabase.__seed('ca_quiz_questions', [{ id: 'q1', week_start: WEEK, age_group: '7-12', status: 'published', position: 1, story_id: story.id, options: ['True', 'False'], correct_index: 0 }]);
   const app = require('../../index');
   const res = await request(app).get(`/current-affairs/admin/quiz?weekStart=${WEEK}&ageGroup=7-12`).set(auth('admin@aivorah.ai'));
   expect(res.body.questions[0].story_title).toBe('Kid title 0');

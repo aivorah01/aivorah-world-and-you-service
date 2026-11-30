@@ -1,6 +1,6 @@
-// Admin content tool (Aivorah team only, middleware/adminAuth.js): review,
-// edit, write and publish stories and quiz questions, and see the analytics.
-// Before this the only way to add or publish content was SQL in Supabase.
+// Admin content tool (Aivorah team only, middleware/adminAuth.js). Stories and
+// quiz questions are published automatically (no approval step); here an
+// admin can edit them, take one down, write their own, and see the analytics.
 const express = require('express');
 const supabase = require('../../services/supabase');
 const { check } = require('../services/db');
@@ -260,52 +260,6 @@ router.post('/stories/:id/regenerate', handle(async (req, res) => {
   res.json({ story: rows[0], warnings: lengthWarnings(rows[0]) });
 }));
 
-// POST /admin/stories/bulk-status { ids: [≤20], status: 'published'|'rejected'|'draft', publishDate? }
-// "Approve the whole digest": only stories waiting for review (or drafts)
-// change, each recorded in the history. Publishing stamps them like the single
-// route. publishDate ('today', 'tomorrow' or YYYY-MM-DD, today or later) moves
-// them to that day; without it each keeps its own date, which must not have
-// passed. Approved stories for a later day are scheduled: students see them
-// only on that day.
-const BULK_STATUSES = ['published', 'rejected', 'draft'];
-function readPublishDate(value, today) {
-  if (value === undefined) return { date: null };
-  if (value === 'today') return { date: today };
-  if (value === 'tomorrow') return { date: addDays(today, 1) };
-  if (isDateString(value) && value >= today) return { date: value };
-  return { error: "publishDate must be 'today', 'tomorrow' or a date (YYYY-MM-DD) that has not passed" };
-}
-router.post('/stories/bulk-status', handle(async (req, res) => {
-  const { ids, status } = req.body || {};
-  if (!Array.isArray(ids) || !ids.length || ids.length > 20) return bad(res, 'ids must list 1 to 20 stories');
-  if (!BULK_STATUSES.includes(status)) return bad(res, `status must be one of ${BULK_STATUSES.join(', ')}`);
-  const today = localDate();
-  const { date: publishDate, error } = readPublishDate(req.body.publishDate, today);
-  if (error) return bad(res, error);
-  const stamp = reviewStamp(req, status);
-  if (status === 'published' && publishDate) stamp.publish_date = publishDate;
-  const results = [];
-  const history = [];
-  for (const id of [...new Set(ids.map(String))]) {
-    if (!isUuid(id)) { results.push({ id, ok: false, reason: 'not a story id' }); continue; }
-    const before = check(await supabase.from('ca_stories').select('status, publish_date').eq('id', id).maybeSingle());
-    if (!before) { results.push({ id, ok: false, reason: 'story not found' }); continue; }
-    if (!['review', 'draft'].includes(before.status)) { results.push({ id, ok: false, reason: `not waiting for review (it is ${before.status})` }); continue; }
-    if (status === 'published' && !publishDate && before.publish_date < today) { results.push({ id, ok: false, reason: pastDateError(before.publish_date) }); continue; }
-    const rows = check(await supabase.from('ca_stories').update(stamp).eq('id', id).in('status', ['review', 'draft']).select('id, status, publish_date'));
-    if (!rows?.length) { results.push({ id, ok: false, reason: 'it changed while saving; reload and try again' }); continue; }
-    const row = rows[0];
-    results.push({ id, ok: true, status: row.status, publish_date: row.publish_date });
-    history.push({
-      actor: req.editorEmail, action: `story.${status}`, entityType: 'story', entityId: id,
-      before: { status: before.status, publish_date: before.publish_date }, after: { status: row.status, publish_date: row.publish_date },
-      detail: status === 'published' ? `Approved with the digest, ${scheduleNote(row.publish_date, today)}` : 'Changed with the digest',
-    });
-  }
-  await audit.record(history);
-  res.json({ updated: results.filter((r) => r.ok).length, results });
-}));
-
 // GET /admin/pipeline/last-run: when the daily pipeline last saved stories and how many.
 router.get('/pipeline/last-run', handle(async (req, res) => {
   const rows = check(await supabase.from('ca_stories').select('created_at, publish_date, review_notes')
@@ -318,12 +272,24 @@ router.get('/pipeline/last-run', handle(async (req, res) => {
 }));
 
 // POST /admin/stories/:id/status { status: 'published' | 'rejected' | 'review' | 'archived' | 'draft' }
+// Taking a live story down (rejected/archived) also takes down its quiz
+// questions, so students no longer get them (answers already given still count).
+const TAKEN_DOWN = ['rejected', 'archived'];
 router.post('/stories/:id/status', handle(async (req, res) => {
   const { status } = req.body || {};
   if (!STATUSES.includes(status)) return bad(res, `status must be one of ${STATUSES.join(', ')}`);
   if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Story not found' });
   const story = await changeStatus(req, res, 'ca_stories', req.params.id, status, reviewStamp(req, status), 'Story');
-  if (story) res.json({ story });
+  if (!story) return;
+  let questionsRemoved = 0;
+  if (TAKEN_DOWN.includes(status)) {
+    const rows = check(await supabase.from('ca_quiz_questions').update({ status: 'archived' })
+      .eq('story_id', req.params.id).in('status', ['draft', 'review', 'published']).select('id')) || [];
+    questionsRemoved = rows.length;
+    await audit.record(rows.map((r) => ({ actor: req.editorEmail, action: 'quiz_question.archived', entityType: 'quiz_question',
+      entityId: r.id, after: { status: 'archived' }, detail: 'Removed with its story' })));
+  }
+  res.json({ story, questionsRemoved });
 }));
 
 // ── Quiz ────────────────────────────────────────────────────────────────────
@@ -420,7 +386,7 @@ async function checkStoryLink(storyId, weekStart) {
   return { warnings };
 }
 
-// POST /admin/quiz — add a question to a week's quiz.
+// POST /admin/quiz — add a question to a week's bank. It is live at once (no approval step).
 router.post('/quiz', handle(async (req, res) => {
   const body = req.body || {};
   const weekStart = readWeek(res, body.week_start);
@@ -431,11 +397,12 @@ router.post('/quiz', handle(async (req, res) => {
   if (error) return bad(res, error);
   const link = await checkStoryLink(patch.story_id, weekStart);
   if (link.error) return bad(res, link.error);
+  const { is_true_fact: _unused, ...stamp } = reviewStamp(req, 'published');
   const saved = check(await supabase.from('ca_quiz_questions')
-    .insert({ ...patch, week_start: weekStart, age_group: ageGroup, status: 'review' }).select('*'));
+    .insert({ ...patch, week_start: weekStart, age_group: ageGroup, ...stamp }).select('*'));
   const question = Array.isArray(saved) ? saved[0] : saved;
   await audit.record({ actor: req.editorEmail, action: 'quiz_question.create', entityType: 'quiz_question', entityId: question?.id,
-    after: { status: 'review', week_start: weekStart, age_group: ageGroup }, detail: 'Written by an editor' });
+    after: { status: 'published', week_start: weekStart, age_group: ageGroup }, detail: 'Written by an editor' });
   res.status(201).json({ question, warnings: link.warnings });
 }));
 
@@ -462,22 +429,6 @@ router.post('/quiz/:id/status', handle(async (req, res) => {
   const { is_true_fact: _ignored, ...stamp } = reviewStamp(req, status);
   const question = await changeStatus(req, res, 'ca_quiz_questions', req.params.id, status, stamp, 'Question');
   if (question) res.json({ question });
-}));
-
-// POST /admin/quiz/publish { weekStart, ageGroup } — publish every question of
-// that quiz that is not rejected or archived.
-router.post('/quiz/publish', handle(async (req, res) => {
-  const body = req.body || {};
-  const weekStart = readWeek(res, body.weekStart);
-  if (!weekStart) return;
-  const ageGroup = readAge(res, body.ageGroup);
-  if (!ageGroup) return;
-  const { is_true_fact: _ignored, ...stamp } = reviewStamp(req, 'published');
-  const rows = check(await supabase.from('ca_quiz_questions').update(stamp)
-    .eq('week_start', weekStart).eq('age_group', ageGroup).in('status', ['draft', 'review']).select('id'));
-  await audit.record((rows || []).map((r) => ({ actor: req.editorEmail, action: 'quiz_question.published', entityType: 'quiz_question',
-    entityId: r.id, after: { status: 'published' }, detail: `Approved with the ${ageGroup} quiz for the week of ${weekStart}` })));
-  res.json({ published: rows?.length || 0 });
 }));
 
 // ── Analytics ───────────────────────────────────────────────────────────────

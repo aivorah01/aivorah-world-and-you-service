@@ -8,9 +8,10 @@ const { readStudent, handle } = require('./helpers');
 const router = express.Router();
 
 // ── GET /current-affairs/digest/today?ageGroup=7-12&studentEmail=&date= ───────
-// Today's published stories for the age group (6 for 7-12, 7 for 13-15).
-// If nothing is published for TODAY yet, the digest is blank (empty stories array).
-// Admin publishes stories first; students only see what is published for today.
+// Today's published stories (6 a day, for both age groups). The daily
+// pipeline publishes them automatically, with no approval step; a story an
+// admin took down (rejected/archived) is not shown. A day with no stories
+// yet gives a blank digest (empty stories array).
 // With studentEmail, each story says whether that student has read it.
 // The optional ?date= query still lets the app view any specific past day.
 router.get('/today', requireSelf((req) => req.query.studentEmail), handle(async (req, res) => {

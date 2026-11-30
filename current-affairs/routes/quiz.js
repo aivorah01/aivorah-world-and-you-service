@@ -1,7 +1,7 @@
 const express = require('express');
 const supabase = require('../../services/supabase');
 const { localDate, isDateString, addDays, quizWeekStart, quizDueDate, isUuid } = require('../services/content');
-const { pickQuizQuestions, publicQuestion, reveal, gradeQuiz } = require('../services/quiz');
+const { pickForStudent, studentSeed, publicQuestion, reveal, gradeQuiz } = require('../services/quiz');
 const { EXCELLENCE_PERCENT } = require('../services/rewards');
 const { check } = require('../services/db');
 const { requireSelf } = require('../middleware/auth');
@@ -9,11 +9,21 @@ const { readStudent, handle } = require('./helpers');
 
 const router = express.Router();
 
-async function weekQuestions(ageGroup, weekStart) {
+// The questions a student's attempt already holds (answered, or graded on submit).
+const answeredIds = (attempt) => (Array.isArray(attempt?.answers) ? attempt.answers : [])
+  .filter((a) => a && a.questionId).map((a) => String(a.questionId));
+
+// The student's 10 questions of the week, in their mixed order: chosen from
+// the week's published bank (one question per story, up to 42) by a seed of
+// student + age group + week, so a refresh or resume shows the same ones.
+// Questions the student already answered stay in even if taken down since.
+async function studentQuestions(email, ageGroup, weekStart, attempt) {
+  const held = new Set(answeredIds(attempt));
   const rows = check(await supabase.from('ca_quiz_questions').select('*')
-    .eq('status', 'published').eq('age_group', ageGroup).eq('week_start', weekStart)
-    .order('position', { ascending: true }));
-  return pickQuizQuestions(rows || []);
+    .eq('age_group', ageGroup).eq('week_start', weekStart)
+    .order('position', { ascending: true })) || [];
+  const pool = rows.filter((q) => q.status === 'published' || held.has(String(q.id)));
+  return pickForStudent(pool, studentSeed(email, ageGroup, weekStart), [...held]);
 }
 
 async function findAttempt(email, ageGroup, weekStart) {
@@ -97,8 +107,8 @@ function resolveWeek(requested, today) {
 }
 
 // ── GET /current-affairs/quiz/week?ageGroup=7-12&studentEmail=&weekStart= ───
-// This week's 10 questions without answers, and the due date (the Saturday:
-// no time limit before then). With studentEmail, also the student's attempt
+// This student's 10 questions of the week (their own mix from the week's
+// bank) without answers, and the due date (the Saturday: no time limit before then). With studentEmail, also the student's attempt
 // if they already submitted it (attempt: null otherwise), or the answers they
 // already gave if they started it (progress: [] otherwise), to resume.
 router.get('/week', requireSelf((req) => req.query.studentEmail), handle(async (req, res) => {
@@ -108,11 +118,11 @@ router.get('/week', requireSelf((req) => req.query.studentEmail), handle(async (
   const weekStart = resolveWeek(req.query.weekStart, localDate());
   if (!weekStart) return res.status(400).json({ error: "weekStart must be this week's or last week's Sunday (YYYY-MM-DD)" });
 
-  const questions = await weekQuestions(ageGroup, weekStart);
+  const row = email ? await findAttempt(email, ageGroup, weekStart) : null;
+  const questions = await studentQuestions(email, ageGroup, weekStart, row);
   let attempt = null;
   let progress = [];
-  if (email && questions.length) {
-    const row = await findAttempt(email, ageGroup, weekStart);
+  if (row && questions.length) {
     if (isSubmitted(row)) attempt = attemptResult(row, questions);
     else if (row) progress = attemptProgress(row, questions);
   }
@@ -145,6 +155,9 @@ router.post('/check', requireSelf((req) => req.body?.studentEmail), handle(async
     .eq('id', questionId).eq('status', 'published').eq('age_group', ageGroup).maybeSingle());
   // Only this week's or last week's quiz can be played (same rule as /submit).
   if (!row || !resolveWeek(row.week_start, localDate())) return res.status(404).json({ error: 'Question not found' });
+  // Only one of this student's own 10 questions: another student's questions stay hidden.
+  const mine = await studentQuestions(email, ageGroup, row.week_start, await findAttempt(email, ageGroup, row.week_start));
+  if (!mine.some((q) => String(q.id) === String(row.id))) return res.status(404).json({ error: 'Question not found' });
   if (answer >= row.options.length) return res.status(400).json({ error: 'answer is not one of the options' });
 
   const selected = await recordAnswer(email, ageGroup, row, answer);
@@ -164,12 +177,11 @@ router.post('/submit', requireSelf((req) => req.body?.studentEmail), handle(asyn
   const weekStart = resolveWeek(body.weekStart, localDate());
   if (!weekStart) return res.status(400).json({ error: "weekStart must be this week's or last week's Sunday (YYYY-MM-DD)" });
 
-  const questions = await weekQuestions(ageGroup, weekStart);
-  if (!questions.length) return res.status(404).json({ error: 'There is no quiz for this week yet' });
-
   const sent = new Map(body.answers.filter((a) => a && a.questionId).map((a) => [String(a.questionId), a.answer]));
   for (let tries = 0; tries < 3; tries++) {
     const existing = await findAttempt(email, ageGroup, weekStart);
+    const questions = await studentQuestions(email, ageGroup, weekStart, existing);
+    if (!questions.length) return res.status(404).json({ error: 'There is no quiz for this week yet' });
     if (isSubmitted(existing)) return res.json({ ...attemptResult(existing, questions), alreadySubmitted: true });
 
     const recorded = new Map((existing?.answers || []).filter((a) => a && a.questionId)

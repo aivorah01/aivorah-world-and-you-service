@@ -4,14 +4,18 @@ jest.mock('../../services/firebaseAdmin', () => require('./helpers/fakeFirebase'
 jest.mock('../../services/dailyTidbit', () => ({}));
 jest.mock('../../services/world', () => ({}));
 
+const crypto = require('crypto');
 const request = require('supertest');
 const app = require('../../index');
 const supabase = require('../../services/supabase');
-const { pickQuizQuestions, gradeQuiz } = require('../../current-affairs/services/quiz');
+const { pickForStudent, studentSeed, gradeQuiz } = require('../../current-affairs/services/quiz');
 const { freezeTime, questionRow, weekQuestions, auth } = require('./helpers/fixtures');
 
 const EMAIL = 'kid@school.in';
-const SLOT = { india: 'india', world: 'world', science: 'science', economy: 'econ-env', environment: 'econ-env', sports: 'sports-society', society: 'sports-society' };
+
+// A full week's bank: 6 stories a day for 7 days, one question per story.
+const bank = (overrides = {}) => Array.from({ length: 42 }, (_, i) =>
+  questionRow({ position: i + 1, question: `Bank Q${i + 1}`, story_id: crypto.randomUUID(), ...overrides }));
 
 beforeEach(() => {
   supabase.__reset();
@@ -31,7 +35,7 @@ function submit(body, email = EMAIL) {
 }
 
 describe('GET /current-affairs/quiz/week', () => {
-  test('returns 10 questions: 2 per category group, 6 MCQ / 2 true-false / 2 reasoning, no answers', async () => {
+  test('returns 10 questions without answers, and the due date', async () => {
     supabase.__seed('ca_quiz_questions', weekQuestions());
     const res = await request(app).get('/current-affairs/quiz/week?ageGroup=7-12');
     expect(res.status).toBe(200);
@@ -40,14 +44,29 @@ describe('GET /current-affairs/quiz/week', () => {
     expect(res.body.dueDate).toBe('2026-11-14');
     const qs = res.body.questions;
     expect(qs).toHaveLength(10);
-    expect(countBy(qs, (q) => SLOT[q.category])).toEqual({ india: 2, world: 2, science: 2, 'econ-env': 2, 'sports-society': 2 });
-    expect(countBy(qs, (q) => q.type)).toEqual({ mcq: 6, true_false: 2, reasoning: 2 });
     for (const q of qs) {
       expect(q).not.toHaveProperty('correct_index');
       expect(q).not.toHaveProperty('correctIndex');
       expect(q).not.toHaveProperty('explanation');
       expect(Object.keys(q).sort()).toEqual(['category', 'id', 'options', 'question', 'storyId', 'type']);
     }
+  });
+
+  test('from a 42-question week each student gets their own 10, the same on every refresh', async () => {
+    const rows = bank();
+    supabase.__seed('ca_quiz_questions', rows);
+    const get = async (email) => (await request(app).get(`/current-affairs/quiz/week?ageGroup=7-12&studentEmail=${email}`).set(auth(email))).body;
+    const a = await get(EMAIL);
+    const b = await get('other@school.in');
+    expect(a.total).toBe(10);
+    expect(b.total).toBe(10);
+    const ids = new Set(rows.map((r) => r.id));
+    expect(a.questions.every((q) => ids.has(q.id))).toBe(true);
+    expect(a.questions.map((q) => q.id)).not.toEqual(b.questions.map((q) => q.id));
+    expect((await get(EMAIL)).questions.map((q) => q.id)).toEqual(a.questions.map((q) => q.id));
+    // Mixed order, not the bank's story order.
+    const positions = a.questions.map((q) => rows.find((r) => r.id === q.id).position);
+    expect(positions).not.toEqual([...positions].sort((x, y) => x - y));
   });
 
   test("only this week's published questions for the age group", async () => {
@@ -94,24 +113,55 @@ describe('GET /current-affairs/quiz/week', () => {
   });
 });
 
-describe('pickQuizQuestions', () => {
-  test('keeps the category and type mix when there are more than 10 candidates', () => {
-    const extra = [
-      questionRow({ category: 'india', question_type: 'mcq', position: 0 }),
-      questionRow({ category: 'india', question_type: 'mcq', position: 0 }),
-      questionRow({ category: 'sports', question_type: 'reasoning', position: 0 }),
-      questionRow({ category: 'world', question_type: 'true_false', position: 0 }),
-    ];
-    const picked = pickQuizQuestions([...extra, ...weekQuestions()]);
-    expect(picked).toHaveLength(10);
-    expect(countBy(picked, (q) => SLOT[q.category])).toEqual({ india: 2, world: 2, science: 2, 'econ-env': 2, 'sports-society': 2 });
-    expect(countBy(picked, (q) => q.question_type)).toEqual({ mcq: 6, true_false: 2, reasoning: 2 });
+describe('pickForStudent', () => {
+  const ids = (list) => list.map((q) => q.id);
+
+  test('10 of the bank, stable for a seed, different between students', () => {
+    const rows = bank();
+    const seed = studentSeed(EMAIL, '7-12', '2026-11-08');
+    const mine = pickForStudent(rows, seed);
+    expect(mine).toHaveLength(10);
+    expect(new Set(ids(mine)).size).toBe(10);
+    expect(ids(pickForStudent([...rows].reverse(), seed))).toEqual(ids(mine)); // bank order does not matter
+    expect(ids(pickForStudent(rows, studentSeed(' KID@School.in ', '7-12', '2026-11-08')))).toEqual(ids(mine)); // email case/spaces
+    const others = ['a@x.in', 'b@x.in', 'c@x.in'].map((e) => ids(pickForStudent(rows, studentSeed(e, '7-12', '2026-11-08'))));
+    for (const o of others) expect(o).not.toEqual(ids(mine));
+    expect(ids(pickForStudent(rows, studentSeed(EMAIL, '7-12', '2026-11-15')))).not.toEqual(ids(mine)); // another week
   });
 
-  test('tops up from other categories when one group is short', () => {
-    const rows = weekQuestions().filter((q) => q.category !== 'science');
-    rows.push(questionRow({ category: 'india', question_type: 'mcq' }), questionRow({ category: 'world', question_type: 'true_false' }));
-    expect(pickQuizQuestions(rows)).toHaveLength(10);
+  test('across many students every question gets used', () => {
+    const rows = bank();
+    const used = new Set();
+    for (let i = 0; i < 60; i++) for (const q of pickForStudent(rows, studentSeed(`s${i}@x.in`, '7-12', '2026-11-08'))) used.add(q.id);
+    expect(used.size).toBe(42);
+  });
+
+  test('a question taken down is replaced; the other 9 stay in the same order', () => {
+    const rows = bank();
+    const seed = studentSeed(EMAIL, '7-12', '2026-11-08');
+    const before = ids(pickForStudent(rows, seed));
+    const after = ids(pickForStudent(rows.filter((r) => r.id !== before[3]), seed));
+    expect(after).toHaveLength(10);
+    expect(after.filter((id) => before.includes(id))).toEqual(before.filter((id) => id !== before[3]));
+    expect(after.filter((id) => !before.includes(id))).toHaveLength(1);
+  });
+
+  test('answered questions are always kept, even when no longer published', () => {
+    const rows = bank();
+    const seed = studentSeed(EMAIL, '7-12', '2026-11-08');
+    const outside = rows.find((r) => !ids(pickForStudent(rows, seed)).includes(r.id));
+    const archived = { ...outside, status: 'archived' };
+    const picked = pickForStudent([...rows.filter((r) => r.id !== outside.id), archived], seed, [outside.id]);
+    expect(picked).toHaveLength(10);
+    expect(ids(picked)).toContain(outside.id);
+    // Not answered and not published: never picked.
+    expect(ids(pickForStudent([...rows.filter((r) => r.id !== outside.id), archived], seed))).not.toContain(outside.id);
+  });
+
+  test('a bank of 10 or fewer: everyone gets all of it', () => {
+    const rows = weekQuestions().slice(0, 7);
+    expect(pickForStudent(rows, 'x')).toHaveLength(7);
+    expect(pickForStudent([], 'x')).toEqual([]);
   });
 });
 
@@ -172,6 +222,15 @@ describe('POST /current-affairs/quiz/check', () => {
     expect(supabase.__rows('ca_quiz_attempts')).toHaveLength(0);
   });
 
+  test("another student's questions cannot be checked", async () => {
+    const rows = bank();
+    supabase.__seed('ca_quiz_questions', rows);
+    const mine = new Set((await request(app).get(`/current-affairs/quiz/week?ageGroup=7-12&studentEmail=${EMAIL}`).set(auth(EMAIL))).body.questions.map((q) => q.id));
+    const notMine = rows.find((r) => !mine.has(r.id));
+    expect((await checkAnswer(notMine.id, 1)).status).toBe(404);
+    expect((await checkAnswer([...mine][0], 1)).status).toBe(200);
+  });
+
   test('unpublished and old questions stay hidden', async () => {
     const draft = questionRow({ status: 'review' });
     const old = questionRow({ week_start: '2026-10-25' });
@@ -182,13 +241,27 @@ describe('POST /current-affairs/quiz/check', () => {
 });
 
 describe('checked answers and the submitted quiz', () => {
+  test('a question taken down after the student answered it stays in their quiz (still out of 10)', async () => {
+    const rows = bank();
+    supabase.__seed('ca_quiz_questions', rows);
+    const url = `/current-affairs/quiz/week?ageGroup=7-12&studentEmail=${EMAIL}`;
+    const before = (await request(app).get(url).set(auth(EMAIL))).body.questions.map((q) => q.id);
+    await checkAnswer(before[0], 1);
+    supabase.__rows('ca_quiz_questions').find((r) => r.id === before[0]).status = 'archived';
+    const after = (await request(app).get(url).set(auth(EMAIL))).body;
+    expect(after.questions.map((q) => q.id)).toEqual(before);
+    expect(after.progress).toHaveLength(1);
+    const res = await submit({ answers: [] });
+    expect(res.body).toMatchObject({ total: 10, score: 1 });
+  });
+
   test('submit uses the checked answers, not changed ones sent later', async () => {
     const rows = weekQuestions();
     supabase.__seed('ca_quiz_questions', rows);
     await checkAnswer(rows[0].id, (rows[0].correct_index + 1) % rows[0].options.length); // wrong, then "fixed" below
     const res = await submit({ answers: answersFor(rows, 10) });
     expect(res.body).toMatchObject({ score: 9, total: 10, alreadySubmitted: false });
-    expect(res.body.results[0].correct).toBe(false);
+    expect(res.body.results.find((r) => r.questionId === rows[0].id).correct).toBe(false);
     expect(supabase.__rows('ca_quiz_attempts')).toHaveLength(1);
   });
 
@@ -251,7 +324,7 @@ describe('POST /current-affairs/quiz/submit', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ score: 8, total: 10, percentage: 80, excellence: true, alreadySubmitted: false, weekStart: '2026-11-08' });
     expect(res.body.results).toHaveLength(10);
-    expect(res.body.results[9]).toMatchObject({ correct: false, correctIndex: rows[9].correct_index, explanation: 'Because.' });
+    expect(res.body.results.find((r) => r.questionId === rows[9].id)).toMatchObject({ correct: false, correctIndex: rows[9].correct_index, explanation: 'Because.' });
 
     const [stored] = supabase.__rows('ca_quiz_attempts');
     expect(stored).toMatchObject({ student_email: EMAIL, age_group: '7-12', week_start: '2026-11-08', score: 8, percentage: 80 });
@@ -279,6 +352,17 @@ describe('POST /current-affairs/quiz/submit', () => {
     supabase.__seed('ca_quiz_questions', rows);
     const res = await submit({ weekStart: '2026-11-01', answers: answersFor(rows, 10) });
     expect(res.body).toMatchObject({ weekStart: '2026-11-01', score: 10 });
+  });
+
+  test("with a 42-question week, the quiz is graded out of the student's own 10", async () => {
+    const rows = bank();
+    supabase.__seed('ca_quiz_questions', rows);
+    const week = (await request(app).get(`/current-affairs/quiz/week?ageGroup=7-12&studentEmail=${EMAIL}`).set(auth(EMAIL))).body;
+    const mine = week.questions.map((q) => rows.find((r) => r.id === q.id));
+    // Answers to every question in the bank: only the student's 10 count.
+    const res = await submit({ answers: answersFor([...mine.slice(0, 7), ...rows.filter((r) => !mine.includes(r))], 7) });
+    expect(res.body).toMatchObject({ score: 7, total: 10, percentage: 70 });
+    expect(res.body.results.map((r) => r.questionId)).toEqual(week.questions.map((q) => q.id));
   });
 
   test('validation, missing quiz and sign-in checks', async () => {

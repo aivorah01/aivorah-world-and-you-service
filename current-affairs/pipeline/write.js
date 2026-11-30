@@ -68,10 +68,13 @@ async function writeOne(item, llm) {
   return { error: `could not write a valid story after a retry (${lastError})` };
 }
 
-async function write(items, llm) {
+// Writes the items in order until `limit` stories are written (the rest are
+// reserves, used only when an earlier one cannot be written).
+async function write(items, llm, { limit = Infinity } = {}) {
   const report = { written: 0, skipped: [] };
   const stories = [];
   for (const item of items) {
+    if (stories.length >= limit) break;
     const result = await writeOne(item, llm);
     if (result.error) { report.skipped.push({ title: item.title, reason: result.error }); continue; }
     report.written++;

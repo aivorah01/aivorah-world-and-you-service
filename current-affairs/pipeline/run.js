@@ -1,24 +1,30 @@
-// The daily Current Affairs pipeline: collect, select, verify, write, save.
-// Every saved story waits for an editor: status 'review', is_true_fact false.
-// Nothing here ever publishes.
+// The daily Current Affairs pipeline: collect, select, verify, write, publish.
+// Publishes up to 6 stories a day (STORIES_PER_DAY) with no approval step:
+// status 'published', reviewed_by 'auto'. is_true_fact stays false (no person
+// checked it); review_notes keeps the automatic check. An Aivorah admin can
+// still edit or take down a live story in the admin tool.
+//
+// Stories the source CONTRADICTS are dropped (verify.js). VERIFIED stories
+// are used before UNCLEAR ones. A day with fewer good items publishes fewer
+// stories (never padded). A second run on the same day only fills what is
+// missing up to 6.
 //
 // It prepares the NEXT day's digest (publish_date = tomorrow, India time), so
-// editors review and approve during the day and the approved stories appear
-// for students the next morning. CA_DIGEST_DAYS_AHEAD (0-3, default 1) changes
-// how far ahead; 0 is the old same-day behaviour.
+// students have a full digest from midnight. CA_DIGEST_DAYS_AHEAD (0-3,
+// default 1) changes how far ahead; 0 publishes for the same day.
 const crypto = require('crypto');
 const { localDate, addDays } = require('../services/content');
 const audit = require('../services/audit');
 const { collect } = require('./collect');
-const { select } = require('./select');
+const { select, STORIES_PER_DAY } = require('./select');
 const { verify } = require('./verify');
 const { write } = require('./write');
 const { createLlm } = require('./llm');
 
-const REVIEW_STATUS = 'review';
+const PUBLISHED = 'published';
 
 // One ca_stories row from a written story.
-function toRow(story, { publishDate, rank }) {
+function toRow(story, { publishDate, rank, now = new Date() }) {
   const w = story.written;
   const [w1, w2, w3] = w.words;
   const v = story.verification;
@@ -26,8 +32,10 @@ function toRow(story, { publishDate, rank }) {
     category: story.category,
     publish_date: publishDate,
     priority: Math.round(story.score * 10) + Math.max(0, 7 - rank), // higher = more important
-    status: REVIEW_STATUS,
+    status: PUBLISHED,
     is_true_fact: false,
+    reviewed_by: 'auto',
+    reviewed_at: now.toISOString(),
     title_kid: w.kid.title, summary_kid: w.kid.summary, what_happened_kid: w.kid.what_happened, why_important_kid: w.kid.why_important,
     title_teen: w.teen.title, summary_teen: w.teen.summary, what_happened_teen: w.teen.what_happened, why_important_teen: w.teen.why_important,
     did_you_know: w.did_you_know,
@@ -51,18 +59,31 @@ function reviewNotes(verification, alsoReportedBy = []) {
   return others.length ? `${head}\nPossibly the same story elsewhere (check before relying on it): ${others.join('; ')}` : head;
 }
 
+// VERIFIED first, then UNCLEAR; within each, the AI's ranking (best first).
+function verifiedFirst(kept) {
+  return [...kept].sort((a, b) => Number(b.verification.result === 'VERIFIED') - Number(a.verification.result === 'VERIFIED'));
+}
+
+// How many more stories the day can take (6 minus those already published for it).
+async function openSlots(supabase, publishDate) {
+  const { data, error } = await supabase.from('ca_stories').select('id')
+    .eq('status', PUBLISHED).eq('publish_date', publishDate);
+  if (error) throw new Error(`Could not count the day's stories: ${error.message}`);
+  return Math.max(0, STORIES_PER_DAY - (data || []).length);
+}
+
 async function saveRows(supabase, rows, report) {
   for (const row of rows) {
-    if (row.status !== REVIEW_STATUS || row.is_true_fact !== false) throw new Error('The pipeline may only save stories for review');
+    if (row.status !== PUBLISHED || row.is_true_fact !== false || row.reviewed_by !== 'auto') throw new Error('The pipeline saves only its own automatically published stories');
     const { data, error } = await supabase.from('ca_stories').insert(row).select('id');
     if (!error) {
       report.saved++;
       const id = Array.isArray(data) ? data[0]?.id : data?.id;
-      // The pipeline only ever creates stories for review; the history says so.
+      // Published with no approval step; the history says so.
       await audit.record({
-        actor: 'pipeline', action: 'story.collected', entityType: 'story', entityId: id,
+        actor: 'pipeline', action: 'story.published', entityType: 'story', entityId: id,
         after: { status: row.status, publish_date: row.publish_date },
-        detail: `Collected from ${row.source} for ${row.publish_date}: ${row.review_notes}`,
+        detail: `Published automatically from ${row.source} for ${row.publish_date}: ${row.review_notes}`,
       }, { client: supabase });
       continue;
     }
@@ -83,8 +104,18 @@ async function runDailyPipeline({ supabase, fetchImpl, llm = createLlm(), now = 
   const report = {
     runId, date: publishDate, runDate: today, startedAt: now.toISOString(), mode: writesEnabled ? 'write' : 'dry-run',
     ...(dryRun || writesEnabled ? {} : { note: 'CA_PIPELINE_ENABLED is not "true": nothing was saved.' }),
+    target: STORIES_PER_DAY, slots: STORIES_PER_DAY,
     feeds: {}, collected: {}, selected: {}, verification: {}, written: 0, saved: 0, skipped: [], rows: [],
   };
+
+  if (writesEnabled) {
+    report.slots = await openSlots(supabase, publishDate);
+    if (!report.slots) {
+      report.note = `${publishDate} already has ${STORIES_PER_DAY} published stories: nothing to do.`;
+      report.finishedAt = new Date().toISOString();
+      return report;
+    }
+  }
 
   const collected = await collect({ supabase, fetchImpl, now });
   report.feeds = { read: collected.report.feedsRead.length, failed: collected.report.feedsFailed };
@@ -96,11 +127,12 @@ async function runDailyPipeline({ supabase, fetchImpl, llm = createLlm(), now = 
   const checked = await verify(chosen.picks, llm, { fetchImpl });
   report.verification = { verified: checked.report.verified, unclear: checked.report.unclear, dropped: checked.report.dropped };
 
-  const written = await write(checked.kept, llm);
+  const written = await write(verifiedFirst(checked.kept), llm, { limit: report.slots });
   report.written = written.report.written;
   report.skipped.push(...written.report.skipped);
 
-  const rows = written.stories.map((s, rank) => toRow(s, { publishDate, rank }));
+  const rows = written.stories.map((s, rank) => toRow(s, { publishDate, rank, now }));
+  if (rows.length < report.slots) report.short = `Only ${rows.length} of ${report.slots} stories could be published for ${publishDate}.`;
   if (writesEnabled) await saveRows(supabase, rows, report);
   else report.rows = rows;
   report.aiCalls = { ...llm.used };
@@ -110,11 +142,12 @@ async function runDailyPipeline({ supabase, fetchImpl, llm = createLlm(), now = 
 
 // A short, safe summary for the server console (no page text, no secrets).
 function summarize(report) {
+  if (report.slots === 0) return `[ca-pipeline] ${report.runId} ${report.date} ${report.mode}: ${report.note}`;
   const failed = (report.feeds.failed || []).map((f) => `${f.source} (${f.reason})`).join('; ') || 'none';
   return `[ca-pipeline] ${report.runId} ${report.date} ${report.mode}: feeds read ${report.feeds.read}, failed ${failed}; `
     + `items ${report.collected.collected} -> kept ${report.collected.kept}; selected ${report.selected.selected}${report.selected.error ? ` (${report.selected.error})` : ''}; `
     + `verified ${report.verification.verified}, unclear ${report.verification.unclear}, dropped ${report.verification.dropped.length}; `
-    + `written ${report.written}; saved ${report.saved}; skipped ${report.skipped.length}`;
+    + `written ${report.written}; published ${report.saved} of ${report.slots}; skipped ${report.skipped.length}`;
 }
 
 // How many days ahead the digest is prepared: CA_DIGEST_DAYS_AHEAD, 0 to 3, default 1 (tomorrow).
@@ -125,4 +158,4 @@ function daysAhead(env = process.env) {
   return Number.isInteger(n) && n >= 0 && n <= 3 ? n : 1;
 }
 
-module.exports = { runDailyPipeline, toRow, reviewNotes, summarize, daysAhead, REVIEW_STATUS };
+module.exports = { runDailyPipeline, toRow, reviewNotes, summarize, daysAhead, verifiedFirst, PUBLISHED };

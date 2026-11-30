@@ -1,5 +1,26 @@
 # CHANGELOG — Current Affairs Module
 
+## 2026-11-30 — No approval: 6 stories a day, one question per story, 10 of 42 per student
+
+- **No Aivorah Admin approval.** The daily pipeline publishes its stories
+  itself (`status 'published'`, `reviewed_by 'auto'`, history
+  `story.published` by `pipeline`). `POST /admin/stories/bulk-status` and
+  `POST /admin/quiz/publish` are removed. Admins can still edit a live story
+  or question and take it down; taking a story down (rejected/archived) also
+  archives its quiz questions (`questionsRemoved` in the answer).
+  Questions an admin writes are live at once.
+- **6 stories a day** for both age groups (13-15 was 7). The AI ranks up to 8
+  (2 reserves); VERIFIED stories are used before UNCLEAR ones; a second run
+  for the same day only fills the gap. Fewer good items: fewer stories.
+- **One question per story.** The Sunday job writes one question per
+  published story of the week for each age group (42 for a full week),
+  published at once; re-running fills only stories without one.
+- **10 of 42 per student.** `GET /quiz/week`, `/quiz/check` and `/quiz/submit`
+  use the student's own 10 (`pickForStudent`, seeded by email + age group +
+  week): stable on refresh/resume, scored out of 10, answered questions kept
+  even if taken down later. `/quiz/check` refuses another student's question.
+- No database change needed.
+
 ## 2026-11-19 — Rewrite from source, supporting reports, PIB, environment, no overwrites
 
 - **Rewrite from source** (`POST /admin/stories/:id/regenerate { request? }`):

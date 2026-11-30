@@ -56,9 +56,12 @@ tests/current-affairs/      — supertest + an in-memory Supabase fake
 
 - Tables `ca_*` and the `ca_apply_progress()` function: aivorah-db migrations
   (`0023_current_affairs.sql` and later).
-- Stories and quiz questions are drafted by the pipeline below and finished
-  in the admin content tool. **Only an editor publishes**: the pipeline saves
-  everything with status `review` (stories also `is_true_fact = false`).
+- **No approval step.** The pipeline below publishes 6 stories a day and one
+  quiz question per story automatically (`status 'published'`,
+  `reviewed_by 'auto'`; stories keep `is_true_fact = false`, since no person
+  checked them). An Aivorah admin can still edit a live story or question, or
+  take it down, in the admin content tool; taking a story down also removes
+  its quiz questions.
 - Environment: see the Current Affairs block in `.env.example`
   (`FIREBASE_SERVICE_ACCOUNT_B64`, `AUTH_ENFORCE` — never `monitor` in production).
 
@@ -90,25 +93,39 @@ To rebuild the data from the PDF:
    failing feed is skipped and reported. Keeps the last 24 hours, strips HTML,
    drops duplicate links and near-identical titles, and anything already in
    `ca_stories` in any status (same `source_url_hash` as the admin tool).
-2. **Select** (`select.js`): a child-safety filter, then one AI call picks 5-7
-   stories (India 2-3, World 2, Science 1, one of sports/environment/society;
-   economy may take one place). Never padded.
+2. **Select** (`select.js`): a child-safety filter, then one AI call ranks up
+   to 8 stories (India up to 3, World 2, Science 1, Economy 1, one of
+   sports/environment/society): 6 to publish and 2 reserves. Never padded.
 3. **Verify** (`verify.js`): reads each source page and asks the AI whether the
    key facts are supported. CONTRADICTED is dropped; an unreadable page is UNCLEAR.
 4. **Write** (`write.js`): both versions (7-12: 50-80 words, 13-15: 100-150),
    a fact, three words (the first for age 7) and a question; length-checked,
    one retry.
-5. **Save** (`run.js`): one `ca_stories` row each, `status 'review'`,
+5. **Publish** (`run.js`): VERIFIED stories first, then UNCLEAR ones, until
+   6 are written (reserves fill in for stories that could not be written).
+   One `ca_stories` row each, `status 'published'`, `reviewed_by 'auto'`,
    `is_true_fact false`, `review_notes` = `AUTO: VERIFIED` or
-   `AUTO: CHECK - <what to check>`.
+   `AUTO: CHECK - <what to check>`. A day with fewer good items publishes
+   fewer stories. A second run for the same day only fills what is missing up
+   to 6 (e.g. after an admin took one down).
 
-AI calls per run are capped (selection 1, checks 8, writing 8, quiz 4).
+AI calls per run are capped (selection 1, checks 8, writing 12; quiz 24 a week).
 
-**Weekly quiz** (`quizGen.js`): the quiz of week_start S (a Sunday) uses only
-**published** stories dated S-6 to S. For 7-12 and 13-15: 10 questions each
-(2 per category slot; 6 multiple choice, 2 true/false, 2 reasoning), each
-with the story it comes from. Saved as `review`; publish the week in the admin
-tool. A week that already has questions is skipped unless `force` is sent.
+**Weekly quiz** (`quizGen.js`): the quiz of week_start S (a Sunday) uses the
+**published** stories dated S-7 to S-1 (6 a day, up to 42). For each age group
+(7-12, 13-15) the AI writes **exactly one question per story** from that story
+only (batches of 7 stories, one retry for stories without a usable question),
+published at once. Running it again only fills in stories that have no
+question yet; `force` replaces the week's questions.
+
+**Each student's 10** (`services/quiz.js` `pickForStudent`): every student
+plays 10 of the week's questions in a mixed order. The choice is a stable
+hash of student email + age group + week and each question id, so it differs
+between students, stays the same on refresh or resume, and barely moves if an
+admin takes a question down (only that one is replaced). Questions a student
+already answered always stay in their quiz, so it is always scored out of 10.
+`/quiz/check` only accepts the student's own 10. A week with 10 or fewer
+questions gives everyone all of them.
 
 **Run it**
 
@@ -146,17 +163,11 @@ the job fails at once with `missing settings: …` naming each one. A run whose
 AI step fails also fails the job, rather than passing with no stories. Both
 workflows can also be started by hand from the Actions tab.
 
-**Editor's daily routine**
+**Admin (no approval)**
 
-1. After 6 AM open Admin → Current Affairs → Stories → **To review**. The top
-   line shows the last automatic run.
-2. Open each story's source link. **VERIFIED** (green) means the key facts
-   matched the source page; **CHECK** (amber) says what to look at.
-3. Open a story to fix either age version (word counters warn outside the targets).
-4. Tick the good stories (or **Select all verified** after checking them),
-   **Publish selected as today's digest**, confirm. **Reject selected** for the rest.
-5. On Sunday open **Weekly quiz**, read both age groups' questions (each shows
-   its story), fix or reject any, then publish the week.
+Nothing needs approving. Admin → Current Affairs shows the live stories and
+the week's questions; open one to fix it, or take it down (a story taken down
+also takes down its quiz questions). The top line shows the last automatic run.
 
 ## Known gaps (carried over from the monolith, not introduced here)
 

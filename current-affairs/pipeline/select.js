@@ -2,9 +2,13 @@
 const { CATEGORIES } = require('../services/content');
 
 const MAX_ITEMS_TO_AI = 60;
-const MAX_STORIES = 7;
-// India 2-3, World 2, Science 1, one from sports/environment/society; economy
-// (RBI, business) may take one place too. Never more than 7 in all.
+// 6 stories are published each day (STORIES_PER_DAY). The AI ranks up to 8:
+// the 2 extra are reserves for stories the source contradicts or that cannot
+// be written. India up to 3, World 2, Science 1, Economy 1, and one from
+// sports/environment/society. Never padded: a day with fewer good items
+// publishes fewer stories.
+const STORIES_PER_DAY = 6;
+const MAX_STORIES = 8;
 const CAPS = { india: 3, world: 2, science: 1, economy: 1, other: 1 };
 const capKey = (category) => (['sports', 'environment', 'society'].includes(category) ? 'other' : category);
 
@@ -15,7 +19,7 @@ function isSuitable(item) {
   return !UNSUITABLE.test(`${item.title} ${item.summary}`);
 }
 
-const PROMPT_A = 'You are the editor of a daily news digest for school children aged 7-15 in India. From the numbered items, choose the best stories. Score each 1-5 on significance, learning value, child relevance, and source strength (5 for PIB, RBI, UN; 3 for newspaper reports). Reject items with crime details, violence, sexual content, gossip, betting, partisan attacks, opinion pieces, tenders, auctions or individual bank penalties. Prefer constructive and educational stories when scores are close, but do not hide important serious news. Return only JSON: {"selected":[{"index":number,"category":"india|world|economy|science|environment|sports|society","score":number,"why":"one short sentence","key_facts":["3 to 5 short facts taken only from the given title and summary"]}]}. Choose 6 items (minimum 5, maximum 7): India 2-3, World 2, Science 1, and 1 from sports, environment or society. Choose fewer if there are not enough good items. Use only the given text; never add facts.';
+const PROMPT_A = 'You are the editor of a daily news digest for school children aged 7-15 in India. From the numbered items, choose the best stories. Score each 1-5 on significance, learning value, child relevance, and source strength (5 for PIB, RBI, UN; 3 for newspaper reports). Reject items with crime details, violence, sexual content, gossip, betting, partisan attacks, opinion pieces, tenders, auctions or individual bank penalties. Prefer constructive and educational stories when scores are close, but do not hide important serious news. Return only JSON: {"selected":[{"index":number,"category":"india|world|economy|science|environment|sports|society","score":number,"why":"one short sentence","key_facts":["3 to 5 short facts taken only from the given title and summary"]}]}. Choose up to 8 items, best first (6 are published, the rest are reserves): India 2-3, World 2, Science 1, Economy at most 1, and 1 from sports, environment or society. Choose fewer if there are not enough good items. Use only the given text; never add facts.';
 
 function itemList(items) {
   return items.map((it, i) => `${i}. [${it.source}; feed: ${it.feedCategory}] ${it.title}\n   ${it.summary.slice(0, 400)}`).join('\n');
@@ -59,4 +63,4 @@ async function select(items, llm) {
   return { picks, report };
 }
 
-module.exports = { select, applyPicks, isSuitable, PROMPT_A, CAPS, MAX_STORIES, MAX_ITEMS_TO_AI };
+module.exports = { select, applyPicks, isSuitable, PROMPT_A, CAPS, MAX_STORIES, STORIES_PER_DAY, MAX_ITEMS_TO_AI };

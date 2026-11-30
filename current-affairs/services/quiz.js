@@ -1,49 +1,41 @@
-// Weekly quiz: choosing the 10 questions and grading answers. Pure functions.
+// Weekly quiz: choosing each student's 10 questions and grading answers. Pure functions.
+const crypto = require('crypto');
 
 const QUIZ_SIZE = 10;
 
-// PRD composition: 2 each from these 5 groups.
-const CATEGORY_SLOTS = [
-  ['india'], ['world'], ['science'], ['economy', 'environment'], ['sports', 'society'],
-];
-const PER_SLOT = 2;
-const TYPE_QUOTA = { mcq: 6, true_false: 2, reasoning: 2 };
-
-function byPosition(a, b) {
-  return (a.position ?? 0) - (b.position ?? 0) || String(a.created_at || '').localeCompare(String(b.created_at || ''));
+// A stable pseudo-random rank for one question for one student.
+function rank(seed, id) {
+  return crypto.createHash('sha256').update(`${seed}|${id}`).digest('hex');
 }
 
-// Picks up to 10 questions: 2 per category group, preferring question types
-// whose quota (6 mcq / 2 true_false / 2 reasoning) is not yet filled, then tops
-// up from whatever is left if a group is short. Keeps the slot order
-// (India, World, Science, Economy/Environment, Sports/Society).
-function pickQuizQuestions(rows) {
-  const pool = [...(rows || [])].sort(byPosition);
-  const used = new Set();
-  const typeCount = { mcq: 0, true_false: 0, reasoning: 0 };
-  const picked = [];
+// The seed: the same student, age group and week always get the same questions.
+function studentSeed(email, ageGroup, weekStart) {
+  return `${String(email || '').trim().toLowerCase()}|${ageGroup}|${weekStart}`;
+}
 
-  const take = (q) => {
-    used.add(q.id);
-    typeCount[q.question_type] = (typeCount[q.question_type] || 0) + 1;
-    picked.push(q);
-  };
-  const preferOpenType = (candidates) =>
-    candidates.find((q) => (typeCount[q.question_type] || 0) < (TYPE_QUOTA[q.question_type] ?? 0)) || candidates[0];
-
-  for (const cats of CATEGORY_SLOTS) {
-    for (let i = 0; i < PER_SLOT; i++) {
-      const candidates = pool.filter((q) => !used.has(q.id) && cats.includes(q.category));
-      if (!candidates.length) break;
-      take(preferOpenType(candidates));
-    }
+// Picks a student's 10 questions from the week's bank (one per story, up to 42)
+// and puts them in a mixed order. Each question gets a rank from a hash of the
+// student's seed and the question id; the 10 lowest ranks are taken, in rank
+// order. So the choice:
+//  - differs between students, and is the same on every refresh or resume;
+//  - barely moves if the bank changes (a question taken down is replaced by
+//    the 11th; the other 9 stay, in the same order);
+//  - always keeps questions the student already answered (answeredIds), even
+//    if they were taken down since, so a started quiz stays out of 10.
+// A bank of 10 or fewer gives everyone all of it.
+function pickForStudent(rows, seed, answeredIds = []) {
+  const answered = new Set((answeredIds || []).map(String));
+  const byId = new Map();
+  for (const q of rows || []) if (q && !byId.has(String(q.id))) byId.set(String(q.id), q);
+  const byRank = (x, y) => (x.r < y.r ? -1 : x.r > y.r ? 1 : 0);
+  const ranked = [...byId.values()].map((q) => ({ q, r: rank(seed, q.id) })).sort(byRank);
+  const isLive = (q) => q.status === undefined || q.status === 'published';
+  const chosen = ranked.filter((x) => answered.has(String(x.q.id))).slice(0, QUIZ_SIZE);
+  for (const x of ranked) {
+    if (chosen.length >= QUIZ_SIZE) break;
+    if (!answered.has(String(x.q.id)) && isLive(x.q)) chosen.push(x);
   }
-  while (picked.length < QUIZ_SIZE) {
-    const candidates = pool.filter((q) => !used.has(q.id));
-    if (!candidates.length) break;
-    take(preferOpenType(candidates));
-  }
-  return picked;
+  return chosen.sort(byRank).map((x) => x.q);
 }
 
 // What the student sees before answering — no correct answer, no explanation.
@@ -93,4 +85,4 @@ function gradeQuiz(questions, answers) {
   return { score, total, percentage: total ? Math.round((score / total) * 100) : 0, results };
 }
 
-module.exports = { QUIZ_SIZE, TYPE_QUOTA, CATEGORY_SLOTS, pickQuizQuestions, publicQuestion, reveal, gradeQuiz };
+module.exports = { QUIZ_SIZE, pickForStudent, studentSeed, publicQuestion, reveal, gradeQuiz };
